@@ -139,10 +139,11 @@ func closeWS(c *websocket.Conn) {
 }
 
 func TestWebSocketMessagesRecorded(t *testing.T) {
-	tr, _, proxyURL := startProxy(t)
+	t.Parallel()
+	tr, _, _ := startProxy(t)
 	srv := echoWSServer(t)
 	target := "wss://" + strings.TrimPrefix(localhostURL(srv.URL), "https://") + "/ws?room=1"
-	c, _, err := wsDialer(t, tr, proxyURL).Dial(target, nil)
+	c, _, err := wsDialer(t, tr, tr.PanelProxyURL()).Dial(target, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +220,8 @@ func TestWebSocketMessagesRecorded(t *testing.T) {
 }
 
 func TestSSEEventsRecorded(t *testing.T) {
-	tr, _, proxyURL := startProxy(t)
+	t.Parallel()
+	tr, _, _ := startProxy(t)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(200)
@@ -236,7 +238,7 @@ func TestSSEEventsRecorded(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	resp, err := proxyClient(t, tr, proxyURL).Get(localhostURL(srv.URL) + "/events")
+	resp, err := proxyClient(t, tr, tr.PanelProxyURL()).Get(localhostURL(srv.URL) + "/events")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,14 +294,14 @@ func unitStream(t *testing.T, host string) (*Traffic, *sink, *mproxy.Flow) {
 	}
 	t.Cleanup(func() { _ = tr.Close() })
 	u, _ := url.Parse("https://" + host + "/ws")
-	f := &mproxy.Flow{Request: &mproxy.Request{Method: "GET", URL: u, Proto: "HTTP/1.1", Header: http.Header{}}, WebScoket: &mproxy.WebSocketData{}}
+	f := &mproxy.Flow{Request: &mproxy.Request{Method: "GET", URL: u, Proto: "HTTP/1.1", Header: http.Header{}}, WebSocket: &mproxy.WebSocketData{}}
 	s := tr.proxy.Addons[0].(*sink)
 	s.WebSocketStart(f)
 	return tr, s, f
 }
 
 func addWS(f *mproxy.Flow, fromClient bool, mt int, content []byte) {
-	f.WebScoket.Messages = append(f.WebScoket.Messages, &mproxy.WebSocketMessage{Type: mt, Content: content, FromClient: fromClient, Timestamp: time.Now()})
+	f.WebSocket.Messages = append(f.WebSocket.Messages, &mproxy.WebSocketMessage{Type: mt, Content: content, FromClient: fromClient, Timestamp: time.Now()})
 }
 
 func onlyExchange(t *testing.T, tr *Traffic) string {
@@ -324,6 +326,7 @@ func metaCounts(t *testing.T, m StreamMessage) (msgs, bytes int64) {
 }
 
 func TestStreamPayloadTruncatedToLimit(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "trunc.test")
 	big := bytes.Repeat([]byte("a"), maxStreamPayload+10)
 	addWS(f, true, websocket.TextMessage, big)
@@ -344,8 +347,9 @@ func TestStreamPayloadTruncatedToLimit(t *testing.T) {
 }
 
 func TestStreamMessageLimitStoresOneMetaRow(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "count.test")
-	for i := 0; i < maxStreamMessages+5; i++ {
+	for i := range maxStreamMessages + 5 {
 		addWS(f, i%2 == 0, websocket.TextMessage, []byte("m"))
 	}
 	s.WebSocketMessage(f)
@@ -372,6 +376,7 @@ func TestStreamMessageLimitStoresOneMetaRow(t *testing.T) {
 }
 
 func TestStreamByteLimitStoresOneMetaRow(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "bytes.test")
 	chunk := bytes.Repeat([]byte{7}, maxStreamPayload)
 	// Each kept 1 MiB payload spills and also keeps its inline tag, so the cap
@@ -382,7 +387,7 @@ func TestStreamByteLimitStoresOneMetaRow(t *testing.T) {
 	}
 	kept := int(maxStreamBytes / cost)
 	n := kept + 1
-	for i := 0; i < n; i++ {
+	for range n {
 		addWS(f, false, websocket.BinaryMessage, chunk)
 	}
 	s.WebSocketMessage(f)
@@ -415,6 +420,7 @@ func TestStreamByteLimitStoresOneMetaRow(t *testing.T) {
 // A payload over maxStreamInline goes to the blob store; the row returns at
 // most 4 KiB and the hash, and the blob holds the whole payload.
 func TestStreamPayloadSpillsAboveInlineLimit(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "spill.test")
 	bigText := []byte(strings.Repeat("0123456789", 1024)) // 10 KiB
 	bigBin := make([]byte, 10*1024)
@@ -452,7 +458,8 @@ func TestStreamPayloadSpillsAboveInlineLimit(t *testing.T) {
 // The server writes a message and closes at once; the message the client read
 // must be recorded even though WebSocketEnd fires as soon as one direction ends.
 func TestWebSocketFinalMessageOnClose(t *testing.T) {
-	tr, _, proxyURL := startProxy(t)
+	t.Parallel()
+	tr, _, _ := startProxy(t)
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := up.Upgrade(w, r, nil)
@@ -464,7 +471,7 @@ func TestWebSocketFinalMessageOnClose(t *testing.T) {
 		_ = c.Close()
 	}))
 	t.Cleanup(srv.Close)
-	c, _, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	c, _, err := wsDialer(t, tr, tr.PanelProxyURL()).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -488,6 +495,7 @@ func TestWebSocketFinalMessageOnClose(t *testing.T) {
 }
 
 func TestDeleteHostRemovesStreamMessagesAndBlobs(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "gone.test")
 	addWS(f, false, websocket.BinaryMessage, bytes.Repeat([]byte{9}, maxInlineBody+1))
 	addWS(f, true, websocket.TextMessage, []byte("small"))
@@ -516,9 +524,10 @@ func TestDeleteHostRemovesStreamMessagesAndBlobs(t *testing.T) {
 
 // A recording failure must never reach the proxied connection.
 func TestWebSocketSurvivesRecordingFailure(t *testing.T) {
-	tr, _, proxyURL := startProxy(t)
+	t.Parallel()
+	tr, _, _ := startProxy(t)
 	srv := echoWSServer(t)
-	c, _, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	c, _, err := wsDialer(t, tr, tr.PanelProxyURL()).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +541,7 @@ func TestWebSocketSurvivesRecordingFailure(t *testing.T) {
 	if err := tr.DB().Close(); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		msg := fmt.Sprintf("after-%d", i)
 		if err := c.WriteMessage(websocket.TextMessage, []byte(msg)); err != nil {
 			t.Fatalf("write %s: %v", msg, err)
@@ -547,8 +556,9 @@ func TestWebSocketSurvivesRecordingFailure(t *testing.T) {
 // Both forwarding goroutines fire the message hook at once; every message must
 // be stored exactly once, each direction in order.
 func TestWebSocketConcurrentDirections(t *testing.T) {
+	t.Parallel()
 	const n = 200
-	tr, _, proxyURL := startProxy(t)
+	tr, _, _ := startProxy(t)
 	up := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := up.Upgrade(w, r, nil)
@@ -557,7 +567,7 @@ func TestWebSocketConcurrentDirections(t *testing.T) {
 		}
 		defer c.Close()
 		go func() {
-			for i := 0; i < n; i++ {
+			for i := range n {
 				if c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("s-%d", i))) != nil {
 					return
 				}
@@ -571,22 +581,20 @@ func TestWebSocketConcurrentDirections(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c, _, err := wsDialer(t, tr, proxyURL).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
+	c, _, err := wsDialer(t, tr, tr.PanelProxyURL()).Dial("wss://"+strings.TrimPrefix(localhostURL(srv.URL), "https://")+"/ws", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < n; i++ {
+	wg.Go(func() {
+		for i := range n {
 			if err := c.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("c-%d", i))); err != nil {
 				t.Errorf("write: %v", err)
 				return
 			}
 		}
-	}()
-	for i := 0; i < n; i++ {
+	})
+	for i := range n {
 		if _, _, err := c.ReadMessage(); err != nil {
 			t.Fatalf("read %d: %v", i, err)
 		}
@@ -627,6 +635,7 @@ func TestWebSocketConcurrentDirections(t *testing.T) {
 // The library's unexported lock is what makes reading its message slices safe;
 // a go-mitmproxy upgrade that renames it must fail here, not race silently.
 func TestLibMutexFound(t *testing.T) {
+	t.Parallel()
 	if libMutex(&mproxy.WebSocketData{}) == nil || libMutex(&mproxy.SSEData{}) == nil {
 		t.Fatal("go-mitmproxy WebSocketData/SSEData no longer have a sync.Mutex field named mu")
 	}

@@ -13,7 +13,7 @@ import (
 func directionStream(t *testing.T, pairs int) (*Traffic, string) {
 	t.Helper()
 	tr, s, f := unitStream(t, "direction.test")
-	for i := 0; i < pairs; i++ {
+	for i := range pairs {
 		addWS(f, true, websocket.TextMessage, []byte("q"+string(rune('0'+i))))
 		addWS(f, false, websocket.TextMessage, []byte("a"+string(rune('0'+i))))
 	}
@@ -23,6 +23,7 @@ func directionStream(t *testing.T, pairs int) (*Traffic, string) {
 }
 
 func TestStreamMessagesByDirection(t *testing.T) {
+	t.Parallel()
 	tr, id := directionStream(t, 3)
 
 	all, total, err := tr.StreamMessagesByDirection(id, "", 0, 50)
@@ -63,6 +64,7 @@ func TestStreamMessagesByDirection(t *testing.T) {
 }
 
 func TestStreamMessagesByDirectionRejectsUnknown(t *testing.T) {
+	t.Parallel()
 	tr, id := directionStream(t, 1)
 	for _, dir := range []string{"meta", "both", "C2S", "c2s' OR 1=1 --"} {
 		if _, _, err := tr.StreamMessagesByDirection(id, dir, 0, 50); !errors.Is(err, ErrBadStreamDirection) {
@@ -73,8 +75,9 @@ func TestStreamMessagesByDirectionRejectsUnknown(t *testing.T) {
 
 // A filtered page keeps the meta row, so dropped messages are never hidden.
 func TestStreamMessagesByDirectionKeepsMetaRow(t *testing.T) {
+	t.Parallel()
 	tr, s, f := unitStream(t, "direction-meta.test")
-	for i := 0; i < maxStreamMessages+4; i++ {
+	for i := range maxStreamMessages + 4 {
 		addWS(f, i%2 == 0, websocket.TextMessage, []byte("m"))
 	}
 	s.WebSocketMessage(f)
@@ -92,6 +95,7 @@ func TestStreamMessagesByDirectionKeepsMetaRow(t *testing.T) {
 }
 
 func TestStreamMessagePageCounts(t *testing.T) {
+	t.Parallel()
 	tr, id := directionStream(t, 2)
 	if _, err := tr.db.Exec(`INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload)
 VALUES(?,5,1,'meta',0,2,'{}')`, id); err != nil {
@@ -142,6 +146,7 @@ VALUES(?,5,1,'meta',0,2,'{}')`, id); err != nil {
 }
 
 func TestTrafficMessagesToolDirection(t *testing.T) {
+	t.Parallel()
 	tr, id := directionStream(t, 2)
 
 	out := toolText(t, tr, "traffic_messages", `{"id":"`+id+`","direction":"s2c"}`)

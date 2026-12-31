@@ -11,6 +11,7 @@ import (
 // task-scope clause with AND, and AND binds tighter than OR, so an unparenthesised
 // disjunction lets the first branch return rows from outside the task scope.
 func TestBuildDSLWhereWrapsOr(t *testing.T) {
+	t.Parallel()
 	node, err := ParseDSL("domain=alpha OR domain=beta")
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +42,7 @@ func TestQueryDSLInScopeOrDoesNotEscape(t *testing.T) {
 	out := fmt.Sprintf("x%d.invalid", stamp)
 	marker := fmt.Sprintf("or%d", stamp)
 
-	if err := assets.upsertTaskScope(TaskScope{TaskID: task.ID, Kind: "root_domain", Domain: root}); err != nil {
+	if err := assets.upsertTaskScope(TaskScope{TaskID: task.ID, Kind: "root_domain", Domain: root, ApprovedByOperator: true}); err != nil {
 		t.Fatalf("seed scope: %v", err)
 	}
 

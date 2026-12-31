@@ -97,15 +97,15 @@ func fetchInputJSON(u string) string {
 	return string(b)
 }
 
-// Each agent kind runs a scripted WebFetch on a URL that redirects to a target
-// no pin covers. The hooks let the call run, so the hop is what the gate sees:
-// each kind must stop at the hop, leave the redirect target untouched and open
-// one request for it. A fifth agent kind added without the redirect policy
-// fails this table once it is added to it. The origin is pinned first: the
+// Each agent kind that carries WebFetch runs a scripted WebFetch on a URL that
+// redirects to a target no pin covers. The hooks let the call run, so the hop
+// is what the gate sees: each kind must stop at the hop, leave the redirect
+// target untouched and open one request for it. Orchestration-only agents
+// (auto, mainagent) carry no WebFetch at all. The origin is pinned first: the
 // hooks never check it here, and the pinned dialer (step 2.1) connects only to
 // a pinned target.
 func TestWebFetchRedirectCheckWiredOnEveryAgentKind(t *testing.T) {
-	for _, kind := range []string{"worker", "planner", "mainagent", "chat"} {
+	for _, kind := range []string{"worker", "planner", "pentest", "chat"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newHookReachFixture(t)
 			d := testDB(t)
@@ -133,9 +133,10 @@ func TestWebFetchRedirectCheckWiredOnEveryAgentKind(t *testing.T) {
 				if _, _, err := p.Plan(ctx, f.expID, nil, f.ts, "probe goal", nil, passHooks{}, nil); err != nil {
 					t.Fatal(err)
 				}
-			case "mainagent":
-				m := NewMainAgent(prov, "test-model", f.workDir, nil, 0, 3)
-				if _, err := m.Chat(ctx, f.expID, 0, nil, f.ts, "probe goal", "status?", passHooks{}, nil, nil, nil, nil, nil); err != nil {
+			case "pentest":
+				c := NewChatAgent(prov, "test-model", t.TempDir(), nil, 0)
+				c.SetGuard(guard.New())
+				if _, err := c.Chat(ctx, "pentest", "conv-redirect-pentest", "fetch it", 3, 0, false, nil); err != nil {
 					t.Fatal(err)
 				}
 			case "chat":
@@ -189,9 +190,9 @@ func TestWebFetchGatedScopeHasNoDirectRetry(t *testing.T) {
 	}
 }
 
-// With the gate off, or without a scope, WebFetch follows redirects as it did
-// with agentcore's own tool: to the end of the chain, and the same error after
-// 10 hops. No database.
+// With the gate off, or without a scope, WebFetch follows redirects as before
+// when no proxy is configured, and fails closed on proxy failure whenever an
+// explicit proxy is configured (no silent direct fallback). No database.
 func TestWebFetchRedirectGateOffUnchanged(t *testing.T) {
 	pinNoiseOff(t) // a gate-off regression test: independent of ARTEX_NOISE_PROFILE
 	loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -204,13 +205,19 @@ func TestWebFetchRedirectGateOffUnchanged(t *testing.T) {
 			WaitBound: time.Minute, Interceptor: intercept.New(nil)}),
 	} {
 		pair := newRedirectPair(t)
-		for _, proxy := range []string{"", "http://127.0.0.1:1"} {
-			if out, isErr := callWebFetch(t, ctx, proxy, pair.start); isErr || !strings.Contains(out, "redirect-target-reached") {
-				t.Fatalf("%s, proxy %q: error=%v out=%q", name, proxy, isErr, out)
-			}
+		if out, isErr := callWebFetch(t, ctx, "", pair.start); isErr || !strings.Contains(out, "redirect-target-reached") {
+			t.Fatalf("%s, direct: error=%v out=%q", name, isErr, out)
 		}
-		if pair.finalHits.Load() != 2 {
-			t.Fatalf("%s: %d hits on the redirect target, want 2", name, pair.finalHits.Load())
+		if pair.finalHits.Load() != 1 {
+			t.Fatalf("%s: %d hits on the redirect target, want 1", name, pair.finalHits.Load())
+		}
+		// With an explicit proxy configured, proxy errors must fail closed rather
+		// than retrying directly and bypassing the proxy.
+		if out, isErr := callWebFetch(t, ctx, "http://127.0.0.1:1", pair.start); !isErr || strings.Contains(out, "redirect-target-reached") {
+			t.Fatalf("%s, failing proxy bypassed directly: error=%v out=%q", name, isErr, out)
+		}
+		if pair.finalHits.Load() != 1 {
+			t.Fatalf("%s: failing proxy still reached target (%d hits)", name, pair.finalHits.Load())
 		}
 		got, _ := callWebFetch(t, ctx, "", loop.URL+"/l")
 		want := actool.NewWebFetch(actool.WebFetchConfig{}).Call

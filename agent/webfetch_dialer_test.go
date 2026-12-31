@@ -145,9 +145,10 @@ func runAgentKind(t *testing.T, kind string, f hookReachFixture, ctx context.Con
 		if _, _, err := p.Plan(ctx, f.expID, nil, f.ts, "probe goal", nil, passHooks{}, nil); err != nil {
 			t.Fatal(err)
 		}
-	case "mainagent":
-		m := NewMainAgent(prov, "test-model", f.workDir, nil, 0, 3)
-		if _, err := m.Chat(ctx, f.expID, 0, nil, f.ts, "probe goal", "status?", passHooks{}, nil, nil, nil, nil, nil); err != nil {
+	case "pentest":
+		c := NewChatAgent(prov, "test-model", t.TempDir(), nil, 0)
+		c.SetGuard(guard.New())
+		if _, err := c.Chat(ctx, "pentest", "conv-dial-pentest", "fetch it", 3, 0, false, nil); err != nil {
 			t.Fatal(err)
 		}
 	case "chat":
@@ -159,11 +160,11 @@ func runAgentKind(t *testing.T, kind string, f hookReachFixture, ctx context.Con
 	}
 }
 
-// Each agent kind's WebFetch reaches a pinned name at its pinned address, and
-// once the name answers another address it connects nowhere and asks. A fifth
-// agent kind built without the dialer fails this table once it is added to it.
+// Each agent kind that carries WebFetch reaches a pinned name at its pinned
+// address, and once the name answers another address it connects nowhere and
+// asks. Orchestration-only agents (auto, mainagent) carry no WebFetch at all.
 func TestWebFetchDialerWiredOnEveryAgentKind(t *testing.T) {
-	for _, kind := range []string{"worker", "planner", "mainagent", "chat"} {
+	for _, kind := range []string{"worker", "planner", "pentest", "chat"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newHookReachFixture(t)
 			d := testDB(t)
@@ -221,9 +222,10 @@ func TestWebFetchProxiedDialIsTheProxy(t *testing.T) {
 	}
 }
 
-// D-8: a run built with the gate off keeps its direct retry when the gate is
-// switched on during the run, and the retry goes through the pinned dialer: a
-// pinned target is dialled at its pinned address, an unpinned one nowhere.
+// D-8: with an explicit proxy configured, withWebFetch always disables direct
+// retry even if built while the gate is off, so a failing proxy fails closed
+// without contacting the target directly. When a caller explicitly opts into
+// Norma's direct retry with PinnedDialer, retries still honor pinned addresses.
 func TestWebFetchRetryAfterLiveSwitchIsPinned(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
@@ -242,20 +244,36 @@ func TestWebFetchRetryAfterLiveSwitchIsPinned(t *testing.T) {
 
 	on.Store(true)
 	pinTarget(t, d, scope, "http://a.example:"+port+"/")
+	// withWebFetch fails closed when the explicit proxy fails, never retrying directly.
+	r, err := tools[0].Call(ctx, json.RawMessage(fetchInputJSON("http://a.example:"+port+"/")), &actool.ToolContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.IsError || strings.Contains(r.Flatten(), "retry-reached") || hits.Load() != 0 {
+		t.Fatalf("withWebFetch with explicit proxy must fail closed: err=%v out=%q hits=%d", r.IsError, r.Flatten(), hits.Load())
+	}
+
+	// Verify PinnedDialer still enforces pins if an opt-in direct-retry client is built directly.
+	optInRetry := actool.NewWebFetch(actool.WebFetchConfig{
+		Proxy:              "http://127.0.0.1:1",
+		CheckRedirect:      intercept.RedirectCheck("WebFetch"),
+		DialContext:        intercept.PinnedDialer("WebFetch", true),
+		DisableDirectRetry: false,
+	})
 	call := func(u string) (string, bool) {
-		r, err := tools[0].Call(ctx, json.RawMessage(fetchInputJSON(u)), &actool.ToolContext{})
-		if err != nil {
-			t.Fatal(err)
+		resCall, callErr := optInRetry.Call(ctx, json.RawMessage(fetchInputJSON(u)), &actool.ToolContext{})
+		if callErr != nil {
+			t.Fatal(callErr)
 		}
-		return r.Flatten(), r.IsError
+		return resCall.Flatten(), resCall.IsError
 	}
 	if out, isErr := call("http://a.example:" + port + "/"); isErr || !strings.Contains(out, "retry-reached") || hits.Load() != 1 {
-		t.Fatalf("pinned target through the retry: error=%v out=%q", isErr, out)
+		t.Fatalf("pinned target through opt-in retry: error=%v out=%q", isErr, out)
 	}
 	if out, isErr := call("http://b.example:" + port + "/"); !isErr || !strings.Contains(out, intercept.TargetApprovalPending) || hits.Load() != 1 {
-		t.Fatalf("unpinned target through the retry: error=%v out=%q", isErr, out)
+		t.Fatalf("unpinned target through opt-in retry: error=%v out=%q", isErr, out)
 	}
-	want := []string{"127.0.0.1:1", "203.0.113.7:" + port, "127.0.0.1:1"}
+	want := []string{"127.0.0.1:1", "127.0.0.1:1", "203.0.113.7:" + port, "127.0.0.1:1"}
 	if got := dialer.calls(); !slices.Equal(got, want) {
 		t.Fatalf("dialled %v, want %v", got, want)
 	}

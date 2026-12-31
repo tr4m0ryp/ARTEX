@@ -3,6 +3,7 @@ package notify
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -18,19 +19,23 @@ const MaskedPrefix = "__masked__"
 
 // MaskedValue generates a masked value:
 //
-//	"__masked__"              original value too short, no hint given
+//	"__masked__"              original value too short for a hint
 //	"__masked__:…ab12cd"      carries the last 6 characters of the original as a hint
 //
 // Exposing only the last 6 characters is a deliberate choice: the recognizable
 // part of a webhook address is at its end (e.g. WeCom's key, Feishu's bot id),
 // while the prefix part is the same across bots and has no discriminative value.
-// The last 6 characters are not enough to reconstruct the credential, but enough
-// for the person who configured it to recognize "that's my group".
+// The hint is only given when at least as many characters stay hidden as are
+// shown: an 8-character credential whose last 6 characters are echoed is
+// effectively published, and a reader cannot tell the hint from the secret.
+const maskedHintMinRunes = 12
+
 func MaskedValue(secret string) string {
-	if len(secret) <= 6 {
+	runes := []rune(secret)
+	if len(runes) < maskedHintMinRunes {
 		return MaskedPrefix
 	}
-	return MaskedPrefix + ":…" + secret[len(secret)-6:]
+	return MaskedPrefix + ":…" + string(runes[len(runes)-6:])
 }
 
 // IsMasked reports whether a value is a masked value (i.e. echoed by the API and
@@ -275,9 +280,7 @@ func isBlankConfigValue(v any) bool {
 // provided" from "provided empty", but the UI does not use that distinction).
 func MergeConfig(stored, incoming map[string]any) map[string]any {
 	out := make(map[string]any, len(stored)+len(incoming))
-	for k, v := range stored {
-		out[k] = v
-	}
+	maps.Copy(out, stored)
 	for k, v := range incoming {
 		if s, ok := v.(string); ok {
 			if IsMasked(s) {

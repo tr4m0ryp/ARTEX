@@ -1,27 +1,26 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useReducer } from "react";
 
 import { useRouter } from "next/navigation";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Spinner } from "@/components/ui/spinner";
 import { t } from "@/i18n";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
+import { initialSetupPageState, setupPageReducer } from "./_state/setup-page.reducer";
+
 export default function SetupPage() {
   const router = useRouter();
-  const [password, setPassword] = useState("");
-  const [confirm, setConfirm] = useState("");
-  const [setupToken, setSetupToken] = useState("");
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [checking, setChecking] = useState(true);
+  const [state, dispatch] = useReducer(setupPageReducer, initialSetupPageState);
+  const { password, confirm, setupToken } = state.form;
   // when the initialization state cannot be fetched, do not default to "not initialized" — that would show the setup form to an
   // instance that already has a password, and following it would overwrite the original. Close the entrance instead.
-  const [unavailable, setUnavailable] = useState(false);
+  const { checking, unavailable, submitting: loading, error } = state.status;
 
   useEffect(() => {
     api
@@ -30,36 +29,43 @@ export default function SetupPage() {
         if (initialized) router.replace("/login");
       })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : t("Unable to connect to the backend service"));
-        setUnavailable(true);
+        dispatch({
+          type: "statusCheckFailed",
+          error: err instanceof Error ? err.message : t("Unable to connect to the backend service"),
+        });
       })
-      .finally(() => setChecking(false));
+      .finally(() => dispatch({ type: "statusChecked" }));
   }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (password !== confirm) {
-      setError(t("The two passwords do not match"));
+      dispatch({ type: "validationFailed", error: t("The two passwords do not match") });
       return;
     }
     if (password.length < 12) {
-      setError(t("Password must be at least 12 characters"));
+      dispatch({ type: "validationFailed", error: t("Password must be at least 12 characters") });
       return;
     }
-    setLoading(true);
-    setError("");
+    dispatch({ type: "submitStarted" });
     try {
       const { token } = await api.initPassword(password, setupToken.trim());
       auth.setToken(token);
       router.replace("/function/tasks");
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("Initialization failed"));
+      dispatch({ type: "submitFailed", error: err instanceof Error ? err.message : t("Initialization failed") });
     } finally {
-      setLoading(false);
+      dispatch({ type: "submitFinished" });
     }
   }
 
-  if (checking) return null;
+  if (checking) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center text-muted-foreground">
+        <Spinner className="size-5" aria-label={t("Loading…")} suppressHydrationWarning />
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-dvh">
@@ -81,7 +87,9 @@ export default function SetupPage() {
       <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">
         <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
           <div className="space-y-4 text-center">
-            <h2 className="text-2xl font-medium tracking-tight">{unavailable ? t("Cannot confirm initialization state") : t("Set initial password")}</h2>
+            <h1 className="text-2xl font-medium tracking-tight">
+              {unavailable ? t("Cannot confirm initialization state") : t("Set initial password")}
+            </h1>
             <p className="mx-auto max-w-xl text-muted-foreground">
               {unavailable
                 ? t(
@@ -94,7 +102,11 @@ export default function SetupPage() {
           </div>
           {unavailable ? (
             <div className="flex flex-col gap-4">
-              {error && <p className="text-center text-sm text-destructive">{error}</p>}
+              {error && (
+                <p role="alert" className="text-center text-sm text-destructive">
+                  {error}
+                </p>
+              )}
               <Button type="button" className="w-full" onClick={() => window.location.reload()}>
                 {t("Retry")}
               </Button>
@@ -106,7 +118,7 @@ export default function SetupPage() {
                 <Input
                   id="setup-token"
                   value={setupToken}
-                  onChange={(e) => setSetupToken(e.target.value)}
+                  onChange={(e) => dispatch({ type: "formFieldChanged", patch: { setupToken: e.target.value } })}
                   placeholder={t("Printed in the server log at startup")}
                   autoFocus
                   autoComplete="off"
@@ -118,7 +130,7 @@ export default function SetupPage() {
                   id="password"
                   type="password"
                   value={password}
-                  onChange={(e) => setPassword(e.target.value)}
+                  onChange={(e) => dispatch({ type: "formFieldChanged", patch: { password: e.target.value } })}
                   placeholder={t("At least 12 characters")}
                   autoComplete="new-password"
                 />
@@ -129,12 +141,16 @@ export default function SetupPage() {
                   id="confirm"
                   type="password"
                   value={confirm}
-                  onChange={(e) => setConfirm(e.target.value)}
+                  onChange={(e) => dispatch({ type: "formFieldChanged", patch: { confirm: e.target.value } })}
                   placeholder={t("Enter the password again")}
                   autoComplete="new-password"
                 />
               </div>
-              {error && <p className="text-sm text-destructive">{error}</p>}
+              {error && (
+                <p role="alert" className="text-sm text-destructive">
+                  {error}
+                </p>
+              )}
               <Button
                 type="submit"
                 className="w-full"
@@ -143,7 +159,9 @@ export default function SetupPage() {
                 {loading ? t("Saving...") : t("Set password and sign in")}
               </Button>
               <p className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-                {t("Traffic capture is off by default. Enable it in System settings after setup if you need provable HTTP findings — captured traffic is required for findings to prove goals.")}
+                {t(
+                  "Traffic capture is on by default: captured HTTP traffic is required for findings to prove goals. Turn it off in System settings if requests must not be recorded. Disabling it stops agent and proxy recording. If you started a capture in the browser extension, press Stop in the extension as well.",
+                )}
               </p>
             </form>
           )}

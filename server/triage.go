@@ -3,7 +3,8 @@ package server
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -23,7 +24,6 @@ import (
 // no base_url/model returns nil, and report_finding behaves exactly as before.
 func (s *Server) triageClient() agent.TriageClient {
 	id := s.triageProfileID()
-	log.Printf("[triage] triageClient: profile_id=%d", id)
 	if id <= 0 {
 		return nil
 	}
@@ -38,6 +38,7 @@ func (s *Server) triageClient() agent.TriageClient {
 	if client == nil {
 		return nil
 	}
+	slog.Info("[triage] initialized triage client", "profile_id", id)
 	return &agent.SystemOneClient{BaseURL: p.BaseURL, APIKey: p.APIKey, Model: p.Model, HTTP: client}
 }
 
@@ -52,7 +53,7 @@ func (s *Server) triageHTTPClient(baseURL string) *http.Client {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if _, err := g.validateURL(ctx, baseURL, "triage"); err != nil {
-		log.Printf("[triage] base_url refused (%v); dedup stays off", err)
+		slog.Warn("[triage] base_url refused, dedup stays off", "err", err)
 		return nil
 	}
 	var tr *http.Transport
@@ -72,6 +73,14 @@ func (s *Server) triageHTTPClient(baseURL string) *http.Client {
 	}
 }
 
+func parseTriageMinConfidence(raw string) (float64, bool) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+		return 0, false
+	}
+	return v, true
+}
+
 // applyTriageThreshold pushes the stored threshold into the agent package. Called on
 // boot and on a settings change; an unreadable or out-of-range value keeps the current
 // threshold. 0 is in range and means "back to the default" (SetTriageMinConfidence).
@@ -83,7 +92,7 @@ func (s *Server) applyTriageThreshold() {
 	if err != nil || !ok {
 		return
 	}
-	if v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); err == nil && v >= 0 && v <= 1 {
+	if v, ok := parseTriageMinConfidence(raw); ok {
 		agent.SetTriageMinConfidence(v)
 	}
 }
@@ -97,8 +106,8 @@ func (s *Server) triageMinConfidence() float64 {
 	if err != nil || !ok {
 		return 0
 	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil {
+	v, ok := parseTriageMinConfidence(raw)
+	if !ok {
 		return 0
 	}
 	return v

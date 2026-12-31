@@ -10,6 +10,7 @@ import (
 )
 
 func TestArgvArityTable(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		argv, want []string
 	}{
@@ -34,6 +35,7 @@ func TestArgvArityTable(t *testing.T) {
 }
 
 func TestArgvPrefixParsing(t *testing.T) {
+	t.Parallel()
 	ok := []struct {
 		cmd  string
 		want []string
@@ -112,19 +114,23 @@ func refusedWith(t *testing.T, want error, cmds ...string) {
 }
 
 func TestArgvRejectsBackground(t *testing.T) {
+	t.Parallel()
 	refusedWith(t, errBackground, "nmap x &", "nmap -p 80 x&")
 }
 
 func TestArgvRejectsRedirections(t *testing.T) {
+	t.Parallel()
 	refusedWith(t, errRedirect, "nmap x > out", "nmap x >> out", "nmap x 2>&1", "nmap x < in",
 		"nmap x <<EOF\nhi\nEOF", "nmap x <<< hi", "nmap x &> out", "> out nmap x")
 }
 
 func TestArgvRejectsPrefixAssignments(t *testing.T) {
+	t.Parallel()
 	refusedWith(t, errAssign, "FOO=bar nmap x", "LD_PRELOAD=/tmp/x.so nmap", "A=1 B=2 nmap x", "PATH=. nmap")
 }
 
 func TestArgvRejectsWrappers(t *testing.T) {
+	t.Parallel()
 	refusedWith(t, errWrapper, "command nmap x", "command -p rm -rf /", "builtin echo x", "env nmap x",
 		"env FOO=1 nmap", "/usr/bin/env nmap", "exec nmap x", "eval nmap x", `"command" rm x`)
 }
@@ -132,10 +138,11 @@ func TestArgvRejectsWrappers(t *testing.T) {
 // A command that does not parse is no match, never an error: Match reports
 // no rule and the normal flow (judge, approval) continues.
 func TestArgvParseFailureIsNoMatch(t *testing.T) {
+	t.Parallel()
 	ic := New(nil)
-	ic.SetRulesForTest([]db.InterceptRule{{ID: 1, Name: "argv allow nmap", Enabled: true, MatchTarget: "tool_input",
-		MatchType: "argv", Pattern: `["nmap"]`, Action: "allow"}})
-	for _, input := range []string{`{"command":"nmap 'unterminated"}`, `{"command":"nmap $("}`, `{"command":""}`, `{}`, `not json`} {
+	ic.SetRulesForTest([]db.InterceptRule{{ID: 1, Name: "argv allow whois", Enabled: true, MatchTarget: "tool_input",
+		MatchType: "argv", Pattern: `["whois"]`, Action: "allow"}})
+	for _, input := range []string{`{"command":"whois 'unterminated"}`, `{"command":"whois $("}`, `{"command":""}`, `{}`, `not json`} {
 		if dec, ok := ic.Match("Bash", []byte(input)); ok {
 			t.Errorf("%s matched: %+v", input, dec)
 		}
@@ -143,6 +150,7 @@ func TestArgvParseFailureIsNoMatch(t *testing.T) {
 }
 
 func TestArgvRuleMatching(t *testing.T) {
+	t.Parallel()
 	bash := func(cmd string) []byte {
 		b, _ := json.Marshal(map[string]string{"command": cmd})
 		return b
@@ -176,6 +184,7 @@ func TestArgvRuleMatching(t *testing.T) {
 }
 
 func TestParseArgvPattern(t *testing.T) {
+	t.Parallel()
 	if got, err := ParseArgvPattern(`["git","push"]`); err != nil || !slices.Equal(got, []string{"git", "push"}) {
 		t.Fatalf("valid pattern: %q %v", got, err)
 	}
@@ -212,22 +221,23 @@ func TestParseArgvPattern(t *testing.T) {
 // An argv allow rule takes its place in the priority order: a deny rule with a
 // higher priority still wins, and an argv rule with a bad pattern is not loaded.
 func TestArgvAllowBelowDeny(t *testing.T) {
+	t.Parallel()
 	ic := New(nil)
 	ic.SetRulesForTest([]db.InterceptRule{
 		{ID: 1, Name: "no force flag", Enabled: true, Priority: 50, MatchTarget: "tool_input", MatchType: "regex",
 			Pattern: `--force`, Action: "deny"},
-		{ID: 2, Name: "argv allow nmap", Enabled: true, Priority: -1000, MatchTarget: "tool_input", MatchType: "argv",
-			Pattern: `["nmap"]`, Action: "allow"},
+		{ID: 2, Name: "argv allow whois", Enabled: true, Priority: -1000, MatchTarget: "tool_input", MatchType: "argv",
+			Pattern: `["whois"]`, Action: "allow"},
 	})
-	dec, ok := ic.Match("Bash", []byte(`{"command":"nmap --force 10.0.0.1"}`))
+	dec, ok := ic.Match("Bash", []byte(`{"command":"whois --force 10.0.0.1"}`))
 	if !ok || dec.Action != "deny" || dec.RuleID != 1 {
 		t.Fatalf("force flag: %+v %v, want the deny rule", dec, ok)
 	}
-	dec, ok = ic.Match("Bash", []byte(`{"command":"nmap 10.0.0.1"}`))
+	dec, ok = ic.Match("Bash", []byte(`{"command":"whois 10.0.0.1"}`))
 	if !ok || dec.Action != "allow" || dec.RuleID != 2 {
-		t.Fatalf("nmap: %+v %v, want the argv allow", dec, ok)
+		t.Fatalf("whois: %+v %v, want the argv allow", dec, ok)
 	}
-	if _, ok := ic.Match("Bash", []byte(`{"command":"nmap 10.0.0.1; id"}`)); ok {
+	if _, ok := ic.Match("Bash", []byte(`{"command":"whois 10.0.0.1; id"}`)); ok {
 		t.Fatal("a compound command matched the argv rule")
 	}
 	if _, ok := compileRule(db.InterceptRule{MatchType: "argv", Pattern: `["-x"]`}); ok {

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,16 +22,64 @@ const (
 	maxChatUpload = 512 << 20 // 512 MiB
 	// Allow multipart headers and boundaries in addition to the file data.
 	chatUploadMultipartOverhead = 1 << 20 // 1 MiB
-	chatUploadLimitMessage      = "files exceed the 512 MiB upload limit"
+	// chatUploadParseMem caps the in-memory multipart buffer before spilling to disk.
+	chatUploadParseMem     = 32 << 20 // 32 MiB
+	chatUploadLimitMessage = "files exceed the 512 MiB upload limit"
 	// maxUploadNameTries bounds the name-1, name-2, … search. A Stat error that
 	// is not "not exist" (a component the filesystem rejects) must stop the
 	// search instead of spinning.
 	maxUploadNameTries = 10000
 )
 
+func chatUploadLimitError(limit int64) string {
+	if limit == maxChatUpload {
+		return chatUploadLimitMessage
+	}
+	if limit > 0 && limit%(1<<20) == 0 {
+		return fmt.Sprintf("files exceed the %d MiB upload limit", limit>>20)
+	}
+	return fmt.Sprintf("files exceed the %d B upload limit", limit)
+}
+
 // safeChatID guards the {id} path segment against traversal — task ids are numeric,
 // session ids are alnum/_/- ; anything with "/" or ".." is rejected.
 var safeChatID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// resolveSessionUploadID maps a scope=session id to the on-disk session
+// directory name. Conversation references ("conv-<id>") resolve through the
+// database to the conversation's immutable session key, falling back to the
+// legacy "conv-<id>" directory for pre-existing rows without a session key.
+func (s *Server) resolveSessionUploadID(id string) (string, int, string) {
+	if !safeChatID.MatchString(id) {
+		return "", http.StatusBadRequest, "invalid id"
+	}
+	if raw, isConv := strings.CutPrefix(id, "conv-"); isConv {
+		if convID, err := strconv.ParseInt(raw, 10, 64); err == nil && convID > 0 && strconv.FormatInt(convID, 10) == raw {
+			if s.m != nil && s.m.pg != nil {
+				c, err := s.m.pg.GetConversation(convID)
+				if err != nil {
+					return "", http.StatusInternalServerError, err.Error()
+				}
+				if c == nil {
+					return "", http.StatusNotFound, "conversation not found"
+				}
+				resolved := c.TranscriptKey()
+				if !safeChatID.MatchString(resolved) || !agent.ValidChatSessionID(resolved) {
+					return "", http.StatusInternalServerError, "invalid conversation session key"
+				}
+				return resolved, 0, ""
+			}
+		}
+	}
+	return id, 0, ""
+}
+
+// Optional test hooks for deterministic chat-upload TOCTOU regression tests
+// (always nil in production).
+var (
+	chatBeforeSaveHook func()
+	chatAfterPinHook   func()
+)
 
 // chatAttachment is one uploaded file as the frontend + agent see it. Path is relative
 // to the chat's working dir (e.g. "uploads/report.txt"), which is the agent's CWD, so
@@ -56,6 +106,10 @@ type chatAttachment struct {
 //	scope=staging → <workDir>/drafts/<id>/uploads/   (pre-task staging: the task has no ID yet;
 //	                files land here first and the frontend writes their abs paths into the task description)
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
+	s.chatUploadWithLimit(w, r, maxChatUpload, chatUploadParseMem)
+}
+
+func (s *Server) chatUploadWithLimit(w http.ResponseWriter, r *http.Request, limit, parseMem int64) {
 	var sub string
 	taskScoped := false
 	switch r.URL.Query().Get("scope") {
@@ -82,26 +136,48 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, "task not found")
 			return
 		}
+		id = t.ID // Pin the resolved task even when the request used "active".
 		if !s.engine.beginTaskOperation(id) {
 			writeErr(w, http.StatusConflict, "Task is being deleted; cannot upload attachments")
 			return
 		}
 		defer s.engine.decInflight(id)
+		if current, _ := s.m.Task(id); current != t {
+			writeErr(w, http.StatusNotFound, "task not found")
+			return
+		}
 		taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 		base = agent.EnsureRunDir(s.m.dir, taskID, 0)
 	} else if sub == "sessions" {
-		base = agent.EnsureSessionDir(s.m.dir, id)
+		resolvedID, errCode, errMsg := s.resolveSessionUploadID(id)
+		if errCode != 0 {
+			writeErr(w, errCode, errMsg)
+			return
+		}
+		base = agent.EnsureSessionDir(s.m.dir, resolvedID)
 	}
-	dir := filepath.Join(base, "uploads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	root, err := os.OpenRoot(s.m.dir)
+	if err != nil {
+		writeErr(w, 500, "failed to open workspace root: "+err.Error())
+		return
+	}
+	defer root.Close()
+	relBase, err := filepath.Rel(s.m.dir, base)
+	if err != nil || relBase == "." || relBase == ".." || strings.HasPrefix(relBase, ".."+string(filepath.Separator)) || filepath.IsAbs(relBase) {
+		writeErr(w, 500, "invalid upload base directory")
+		return
+	}
+	relDir := filepath.Join(relBase, "uploads")
+	if err := ensureRootRealDir(root, relDir, 0o755); err != nil {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload+chatUploadMultipartOverhead)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	limitMsg := chatUploadLimitError(limit)
+	r.Body = http.MaxBytesReader(w, r.Body, limit+chatUploadMultipartOverhead)
+	if err := r.ParseMultipartForm(parseMem); err != nil {
 		var sizeErr *http.MaxBytesError
 		if errors.As(err, &sizeErr) {
-			writeErr(w, http.StatusRequestEntityTooLarge, chatUploadLimitMessage)
+			writeErr(w, http.StatusRequestEntityTooLarge, limitMsg)
 			return
 		}
 		writeErr(w, 400, "failed to parse the upload: "+err.Error())
@@ -117,8 +193,8 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	for _, hdr := range files {
 		totalSize += hdr.Size
 	}
-	if totalSize > maxChatUpload {
-		writeErr(w, http.StatusRequestEntityTooLarge, chatUploadLimitMessage)
+	if totalSize > limit {
+		writeErr(w, http.StatusRequestEntityTooLarge, limitMsg)
 		return
 	}
 	out := make([]chatAttachment, 0, len(files))
@@ -127,51 +203,33 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue
 		}
-		dest, err := uniqueUploadPath(dir, name)
+		if chatBeforeSaveHook != nil {
+			chatBeforeSaveHook()
+		}
+		finalName, err := saveRootChatUpload(root, relDir, name, hdr)
 		if err != nil {
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
-		if err := saveUpload(hdr, dest); err != nil {
-			writeErr(w, 500, "Save failed: "+err.Error())
-			return
-		}
-		base := filepath.Base(dest)
-		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
+		abs := filepath.Join(base, "uploads", finalName)
+		out = append(out, chatAttachment{Name: finalName, Path: "uploads/" + finalName, Size: hdr.Size, Abs: abs})
+	}
+	if taskScoped && len(out) > 0 {
+		s.clearPausedSandboxSeen(id)
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
-// uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
-// so re-uploading the same filename never clobbers a prior attachment.
-func uniqueUploadPath(dir, name string) (string, error) {
-	if dest, ok, err := uploadPathFree(filepath.Join(dir, name)); err != nil || ok {
-		return dest, err
+// taskChatAttachmentBase is the directory the main agent sees its uploaded
+// attachments in. The task main-agent chat always runs inside the task sandbox
+// (withTaskSandbox), where tasks/<id> is mounted at /workspace and the main run
+// directory is /workspace/main; outside required-sandbox mode the agent works on
+// the host run directory. Mirrors workerUploadPath in draft_promote.go.
+func taskChatAttachmentBase(mainDir string) string {
+	if agent.SandboxRequired() {
+		return "/workspace/main"
 	}
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	for i := 1; i <= maxUploadNameTries; i++ {
-		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		dest, ok, err := uploadPathFree(cand)
-		if err != nil || ok {
-			return dest, err
-		}
-	}
-	return "", fmt.Errorf("no free name for upload %q", name)
-}
-
-// uploadPathFree reports whether path can be created. ok is false when a file
-// or a symlink (including a dangling one) is already there. Any other Lstat
-// error is returned so the caller stops.
-func uploadPathFree(path string) (dest string, ok bool, err error) {
-	_, err = os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return path, true, nil
-	}
-	if err != nil {
-		return "", false, err
-	}
-	return "", false, nil
+	return mainDir
 }
 
 // composeAgentMessage appends an attachment manifest to the user's message so the agent
@@ -212,4 +270,114 @@ func humanBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+// ensureRootRealDir creates each missing component of relDir inside root and
+// verifies via no-follow directory pinning that every component (including the
+// final directory) is a real directory, never a symlink.
+func ensureRootRealDir(root *os.Root, relDir string, perm os.FileMode) error {
+	clean := filepath.Clean(relDir)
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" {
+		return fmt.Errorf("invalid relative directory %q", relDir)
+	}
+	dirRoot, err := openRootRealDir(root, clean, true, perm)
+	if err != nil {
+		return err
+	}
+	return dirRoot.Close()
+}
+
+// saveRootChatUpload re-verifies and pins root/relDir without following
+// symlinks immediately before saving, chooses a free single-segment filename
+// inside that pinned directory, and writes via O_WRONLY|O_CREATE|O_EXCL so a
+// parent swapped during multipart parsing or between files cannot redirect the
+// write into a denied subtree or outside the workspace.
+func saveRootChatUpload(root *os.Root, relDir, name string, hdr *multipart.FileHeader) (string, error) {
+	uploadsRoot, err := openRootRealDir(root, relDir, true, 0o755)
+	if err != nil {
+		return "", err
+	}
+	defer uploadsRoot.Close()
+	if chatAfterPinHook != nil {
+		chatAfterPinHook()
+	}
+	src, err := hdr.Open()
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	var out *os.File
+	var finalName string
+	for attempt := 0; attempt < 16; attempt++ {
+		_, finalName, err = uniqueRootUploadPath(uploadsRoot, ".", name)
+		if err != nil {
+			return "", err
+		}
+		if !validSingleSegment(finalName) {
+			return "", errPathEscape
+		}
+		out, err = uploadsRoot.OpenFile(finalName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		break
+	}
+	if out == nil {
+		return "", fmt.Errorf("no free name for upload %q", name)
+	}
+	fi, statErr := out.Stat()
+	if statErr != nil || !fi.Mode().IsRegular() || wsFileHasMultipleLinks(fi) {
+		_ = out.Close()
+		removeIfSameFile(uploadsRoot, finalName, fi)
+		if statErr != nil {
+			return "", statErr
+		}
+		return "", fmt.Errorf("refusing to write a non-regular or multiply-linked file")
+	}
+	if _, err := io.Copy(out, src); err != nil {
+		_ = out.Close()
+		removeIfSameFile(uploadsRoot, finalName, fi)
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		removeIfSameFile(uploadsRoot, finalName, fi)
+		return "", err
+	}
+	return finalName, nil
+}
+
+func uniqueRootUploadPath(root *os.Root, relDir, name string) (relPath, finalName string, err error) {
+	if ok, err := rootUploadPathFree(root, filepath.Join(relDir, name)); err != nil {
+		return "", "", err
+	} else if ok {
+		return filepath.Join(relDir, name), name, nil
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 1; i <= maxUploadNameTries; i++ {
+		candName := fmt.Sprintf("%s-%d%s", stem, i, ext)
+		candRel := filepath.Join(relDir, candName)
+		ok, err := rootUploadPathFree(root, candRel)
+		if err != nil {
+			return "", "", err
+		}
+		if ok {
+			return candRel, candName, nil
+		}
+	}
+	return "", "", fmt.Errorf("no free name for upload %q", name)
+}
+
+func rootUploadPathFree(root *os.Root, relPath string) (bool, error) {
+	_, err := root.Lstat(relPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
 }

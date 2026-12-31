@@ -99,6 +99,14 @@ if [ -z "${ARTEX_BUILD_VERSION:-}" ]; then
 fi
 # Release tags are commonly passed with a v prefix; keep the binary version consistent.
 ARTEX_BUILD_VERSION="${ARTEX_BUILD_VERSION#v}"
+# Source revision, shown by /health and the UI next to the version. Docker builds
+# pass it explicitly because the build context has no .git; a local build derives
+# it from the checkout.
+ARTEX_REVISION="${ARTEX_REVISION:-}"
+if [ -z "$ARTEX_REVISION" ] && command -v git >/dev/null 2>&1 \
+   && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  ARTEX_REVISION="$(git rev-parse HEAD 2>/dev/null || true)"
+fi
 ARTEX_OUTPUT_DIR="${ARTEX_OUTPUT_DIR:-dist}"
 ARTEX_PACKAGE_DIR="${ARTEX_PACKAGE_DIR:-$ARTEX_OUTPUT_DIR}"
 ARTEX_UPX_ARGS="${ARTEX_UPX_ARGS:---best --lzma}"
@@ -115,6 +123,12 @@ if [ "${ARTEX_SKIP_FRONTEND:-0}" = "1" ]; then
   [ -d server/webui/dist ] || die "ARTEX_SKIP_FRONTEND=1 but server/webui/dist does not exist"
 else
   command -v npm >/dev/null 2>&1 || die "npm not detected (building the frontend static assets requires Node.js/npm)"
+  # Next.js 16 requires Node >= 20.9; CI and the Dockerfile use Node 22.
+  node_ver="$(node --version 2>/dev/null | sed 's/^v//')"
+  node_major="${node_ver%%.*}"; node_rest="${node_ver#*.}"; node_minor="${node_rest%%.*}"
+  if [ -z "$node_major" ] || [ "$node_major" -lt 20 ] || { [ "$node_major" -eq 20 ] && [ "${node_minor:-0}" -lt 9 ]; }; then
+    die "Node.js >= 20.9 is required to build the frontend (found ${node_ver:-none}); Node 22 LTS recommended. Install via nvm/fnm/NodeSource, or set ARTEX_SKIP_FRONTEND=1 to reuse server/webui/dist."
+  fi
   command -v rsync >/dev/null 2>&1 || die "rsync not detected"
   info "Building frontend static assets"
   if [ "${ARTEX_SKIP_NPM_CI:-0}" != "1" ]; then
@@ -166,13 +180,19 @@ package_binary() {
   goos="$2"
   goarch="$3"
   package_name="artex-${ARTEX_BUILD_VERSION}-${goos}-${goarch}"
-  package_root="${ARTEX_PACKAGE_DIR}/${package_name}"
+  case "$package_name" in
+    */*|*\\*) die "release package name must not contain path separators" ;;
+  esac
   archive="${ARTEX_PACKAGE_DIR}/${package_name}.zip"
 
   command -v zip >/dev/null 2>&1 || die "packaging requires zip"
-  rm -rf "$package_root" "$archive"
-  mkdir -p "$package_root"
-  cp "$binary" "$package_root/"
+  [ ! -d "$archive" ] || die "archive path is a directory: $archive"
+  package_root="$package_stage/$package_name"
+  mkdir "$package_root"
+  # ARTEX_OUTPUT controls the build path, but the launchers use a fixed name.
+  local packaged_binary=artex
+  if [ "$goos" = windows ]; then packaged_binary=artex.exe; fi
+  cp "$binary" "$package_root/$packaged_binary"
   # The guardian start script is the official entry point: the page's one-click
   # update relies on it to relaunch the process after it exits; running the artex
   # binary directly means it never comes back up after an update. Ship only the one
@@ -184,11 +204,12 @@ package_binary() {
     chmod +x "$package_root/start.sh"
   fi
   cp -R skills "$package_root/"
+  cp -R wordlists "$package_root/"
+  rm -rf "$package_root/wordlists/seclists" "$package_root/wordlists/upstream" "$package_root/wordlists/.cache"
   cp config.example.json "$package_root/"
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
-  (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")
+  (cd "$package_stage" && zip -q -r -9 "$package_name.zip" "$package_name")
   rm -rf "$package_root"
-  ok "Release archive: $archive"
 }
 
 build_target() {
@@ -213,7 +234,9 @@ build_target() {
   fi
   mkdir -p "$(dirname "$output")"
 
-  info "Compiling ${goos}/${goarch}, version ${ARTEX_BUILD_VERSION}"
+  info "Compiling ${goos}/${goarch}, version ${ARTEX_BUILD_VERSION}${ARTEX_REVISION:+ (${ARTEX_REVISION:0:12})}"
+  LDFLAGS="-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}"
+  [ -n "${ARTEX_REVISION:-}" ] && LDFLAGS="${LDFLAGS} -X main.revision=${ARTEX_REVISION}"
   GOSUMDB="$ARTEX_GOSUMDB" \
   CGO_ENABLED=0 \
   GOOS="$goos" \
@@ -221,7 +244,7 @@ build_target() {
   go build \
     -tags embedui \
     -trimpath \
-    -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}" \
+    -ldflags "${LDFLAGS}" \
     -o "$output" \
     ./cmd/artex
 
@@ -231,22 +254,35 @@ build_target() {
   ok "Build complete: $output"
 }
 
-write_checksums() {
-  [ "$ARTEX_PACKAGE" = "1" ] || return 0
-  checksum_file="$ARTEX_PACKAGE_DIR/SHA256SUMS"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$ARTEX_PACKAGE_DIR" && for archive in *.zip; do sha256sum "$archive"; done > "$(basename "$checksum_file")")
-  elif command -v shasum >/dev/null 2>&1; then
-    (cd "$ARTEX_PACKAGE_DIR" && for archive in *.zip; do shasum -a 256 "$archive"; done > "$(basename "$checksum_file")")
-  else
-    warn "Neither sha256sum nor shasum detected; skipping SHA256SUMS"
-    return 0
+rollback_packages() {
+  local artifact name failed=0
+  for artifact in "${artifacts[@]}"; do
+    # Only successful renames have removed their source from staging.
+    [ ! -e "$artifact" ] || continue
+    name=${artifact##*/}
+    if [ -e "$package_stage/previous/$name" ] || [ -L "$package_stage/previous/$name" ]; then
+      mv -f "$package_stage/previous/$name" "$ARTEX_PACKAGE_DIR/" || failed=1
+    else
+      rm -f -- "$ARTEX_PACKAGE_DIR/$name" || failed=1
+    fi
+  done
+  if [ "$failed" = 1 ]; then
+    warn "Rollback incomplete. Recover files from $package_stage/previous before removing $package_stage"
+    return 1
   fi
-  ok "Checksum file: $checksum_file"
+  rm -rf -- "$package_stage"
 }
 
 mkdir -p "$ARTEX_OUTPUT_DIR"
-if [ "$ARTEX_PACKAGE" = "1" ]; then mkdir -p "$ARTEX_PACKAGE_DIR"; fi
+if [ "$ARTEX_PACKAGE" = "1" ]; then
+  mkdir -p "$ARTEX_PACKAGE_DIR"
+  # An unpacked release may already occupy the directory named after a target.
+  # Build privately on the destination filesystem until all targets succeed.
+  # A second publisher must not overwrite files while we are rolling back.
+  package_stage="$ARTEX_PACKAGE_DIR/.artex-package.lock"
+  mkdir -m 700 "$package_stage" || die "check for a running or interrupted build in $package_stage"
+  trap 'rm -rf -- "$package_stage"' EXIT
+fi
 
 old_ifs="$IFS"
 IFS=','
@@ -260,6 +296,54 @@ for target in "${targets[@]}"; do
 done
 
 if [ "$ARTEX_PACKAGE" = "1" ]; then
-  write_checksums
+  if command -v sha256sum >/dev/null 2>&1; then
+    checksum=(sha256sum)
+  elif command -v shasum >/dev/null 2>&1; then
+    checksum=(shasum -a 256)
+  else
+    die "packaging requires sha256sum or shasum"
+  fi
+  [ ! -d "$ARTEX_PACKAGE_DIR/SHA256SUMS" ] || die "checksum path is a directory: $ARTEX_PACKAGE_DIR/SHA256SUMS"
+
+  manifest="$package_stage/SHA256SUMS"
+  : > "$manifest"
+  artifacts=("$package_stage"/*.zip "$manifest")
+  if [ "${#artifacts[@]}" -lt 2 ] || [ ! -f "${artifacts[0]}" ]; then
+    die "no ZIPs built; ARTEX_TARGETS must name at least one OS/ARCH target"
+  fi
+  mkdir "$package_stage/previous"
+  for artifact in "${artifacts[@]}"; do
+    dest="$ARTEX_PACKAGE_DIR/${artifact##*/}"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+      # Retain the old inode until the manifest lands. Fall back to a copy
+      # on filesystems without hard links.
+      ln -P "$dest" "$package_stage/previous/" 2>/dev/null || cp -pP "$dest" "$package_stage/previous/"
+    fi
+  done
+
+  trap rollback_packages EXIT
+  for artifact in "${artifacts[@]}"; do
+    if [ "$artifact" = "$manifest" ]; then
+      # Hash the final paths, including aliases of replaced ZIPs. Publish
+      # the manifest last so checksum failures also roll back the archives.
+      (
+        cd "$ARTEX_PACKAGE_DIR"
+        for archive in *.zip; do
+          [ -f "$archive" ] || continue
+          if [[ -L "$archive" && "$archive" -ef SHA256SUMS ]]; then
+            die "$archive aliases SHA256SUMS and cannot be checksummed"
+          fi
+          "${checksum[@]}" -- "$archive"
+        done
+      ) > "$manifest"
+    fi
+    mv -f "$artifact" "$ARTEX_PACKAGE_DIR/"
+  done
+  trap - EXIT
+  rm -rf -- "$package_stage"
+  for artifact in "${artifacts[@]}"; do
+    [ "$artifact" = "$manifest" ] || ok "Release archive: $ARTEX_PACKAGE_DIR/${artifact##*/}"
+  done
+  ok "Checksum file: $ARTEX_PACKAGE_DIR/SHA256SUMS"
   info "Release packages generated in: $ARTEX_PACKAGE_DIR"
 fi

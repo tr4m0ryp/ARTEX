@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   Code2Icon,
@@ -18,6 +19,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -49,8 +51,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { intlLocale, t } from "@/i18n";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
+import { formatShortDateTime } from "@/lib/format";
+import { refreshQueries, writeQueryData } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
 import {
   buildMatchers,
   DEFAULT_REQUEST_HOOK_SOURCE,
@@ -64,42 +70,18 @@ import {
 } from "@/lib/tamper-hooks";
 import type {
   TamperDryRunRequest,
-  TamperDryRunResult,
   TamperHook,
   TamperHookPhase,
+  TamperHooksListResp,
   TamperHookVersion,
   TrafficExchange,
 } from "@/lib/types";
 
-function fmtDateTime(ts: string) {
-  if (!ts) return "";
-  return new Date(ts).toLocaleString(intlLocale, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-interface EditorState {
-  mode: "create" | "edit";
-  id?: number;
-  enabled: boolean;
-  name: string;
-  phase: TamperHookPhase;
-  priority: string;
-  note: string;
-  methods: string;
-  host: string;
-  urlRegex: string;
-  headers: string;
-  bodyRegex: string;
-  status: string;
-  respHeaders: string;
-  respBodyRegex: string;
-  source: string;
-}
+import {
+  type EditorState,
+  initialTamperHooksPanelState,
+  tamperHooksPanelReducer,
+} from "../_state/tamper-hooks-panel.reducer";
 
 function emptyEditor(phase: TamperHookPhase = "request"): EditorState {
   return {
@@ -142,216 +124,152 @@ function editorFromHook(h: TamperHook): EditorState {
   };
 }
 
-interface DryRunTarget {
-  label: string;
-  hookId?: number;
-  inline?: {
-    name: string;
-    phase: TamperHookPhase;
-    matchers: ReturnType<typeof buildMatchers>;
-    source: string;
-  };
-}
-
 export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: TrafficExchange[] }) {
-  const [hooks, setHooks] = React.useState<TamperHook[]>([]);
-  const [enabledByEnv, setEnabledByEnv] = React.useState<boolean>(true);
-  const [loading, setLoading] = React.useState(true);
-  const [loadError, setLoadError] = React.useState<string | null>(null);
-  const [togglingId, setTogglingId] = React.useState<number | null>(null);
+  const [state, dispatch] = React.useReducer(tamperHooksPanelReducer, initialTamperHooksPanelState);
+  const { editor, deleteTarget, versionHistory, dryRun } = state;
+  const { hook: versionsHook, rollbackTarget } = versionHistory;
+  const dryRunTarget = dryRun.target;
 
-  // Create / Edit dialog state
-  const [editor, setEditor] = React.useState<EditorState | null>(null);
-  const [saving, setSaving] = React.useState(false);
-  const [formError, setFormError] = React.useState<string | null>(null);
+  const queryClient = useQueryClient();
+  const hooksQuery = useQuery({ queryKey: queryKeys.trafficHooks(), queryFn: api.trafficHooks });
+  const hooks = hooksQuery.data?.hooks ?? [];
+  const enabledByEnv = hooksQuery.data ? Boolean(hooksQuery.data.enabled_by_env) : true;
+  const loading = hooksQuery.isFetching;
+  const hooksRead = useReadState(queryKeys.trafficHooks());
+  const hooksFresh = hooksRead.fresh;
+  const listError = hooksQuery.isFetching || !hooksQuery.data ? null : (hooksQuery.error?.message ?? null);
+  const reloadHooks = () => refreshQueries(queryClient, { queryKey: queryKeys.trafficHooks() });
 
-  // Delete confirmation
-  const [deleteTarget, setDeleteTarget] = React.useState<TamperHook | null>(null);
-  const [deleting, setDeleting] = React.useState(false);
+  const versionsQuery = useQuery({
+    queryKey: queryKeys.trafficHookVersions(versionsHook?.id ?? 0),
+    queryFn: () => api.trafficHookVersions(versionsHook?.id ?? 0),
+    select: (r) => r.versions ?? [],
+    enabled: versionsHook !== null,
+    gcTime: 0,
+  });
+  const versions = versionsQuery.data ?? [];
 
-  // Versions sheet
-  const [versionsHook, setVersionsHook] = React.useState<TamperHook | null>(null);
-  const [versions, setVersions] = React.useState<TamperHookVersion[]>([]);
-  const [versionsLoading, setVersionsLoading] = React.useState(false);
-  const [expandedVersion, setExpandedVersion] = React.useState<number | null>(null);
-  const [rollbackTarget, setRollbackTarget] = React.useState<TamperHookVersion | null>(null);
-  const [rollingBack, setRollingBack] = React.useState(false);
-
-  // Dry-run sheet
-  const [dryRunTarget, setDryRunTarget] = React.useState<DryRunTarget | null>(null);
-  const [dryRunInputMode, setDryRunInputMode] = React.useState<"synthetic" | "exchange">("synthetic");
-  const [dryRunExchangeId, setDryRunExchangeId] = React.useState("");
-  const [dryRunLoadingExchange, setDryRunLoadingExchange] = React.useState(false);
-  const [dryRunExchangeWarning, setDryRunExchangeWarning] = React.useState<string | null>(null);
-  const [dryRunMethod, setDryRunMethod] = React.useState("GET");
-  const [dryRunUrl, setDryRunUrl] = React.useState("https://example.test/api/v1/items");
-  const [dryRunReqHeaders, setDryRunReqHeaders] = React.useState("Accept: application/json");
-  const [dryRunReqBody, setDryRunReqBody] = React.useState("");
-  const [dryRunStatus, setDryRunStatus] = React.useState("200");
-  const [dryRunRespHeaders, setDryRunRespHeaders] = React.useState("Content-Type: application/json");
-  const [dryRunRespBody, setDryRunRespBody] = React.useState('{"ok":true}');
-  const [dryRunRunning, setDryRunRunning] = React.useState(false);
-  const [dryRunError, setDryRunError] = React.useState<string | null>(null);
-  const [dryRunResult, setDryRunResult] = React.useState<TamperDryRunResult | null>(null);
-
-  const loadHooks = React.useCallback(async () => {
-    setLoading(true);
-    setLoadError(null);
-    try {
-      const res = await api.trafficHooks();
-      setHooks(res.hooks ?? []);
-      setEnabledByEnv(Boolean(res.enabled_by_env));
-    } catch (e) {
-      setLoadError((e as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  React.useEffect(() => {
-    void loadHooks();
-  }, [loadHooks]);
-
-  const handleToggle = async (hook: TamperHook, next: boolean) => {
-    setTogglingId(hook.id);
-    try {
-      const updated = await api.toggleTrafficHook(hook.id, next);
-      setHooks((prev) => prev.map((h) => (h.id === hook.id ? updated : h)));
+  const toggle = useMutation({
+    mutationFn: ({ hook, next }: { hook: TamperHook; next: boolean }) => api.toggleTrafficHook(hook.id, next),
+    onSuccess: (updated, { hook, next }) => {
+      void writeQueryData<TamperHooksListResp>(queryClient, queryKeys.trafficHooks(), (prev) =>
+        prev ? { ...prev, hooks: (prev.hooks ?? []).map((h) => (h.id === updated.id ? updated : h)) } : prev,
+      );
       toast.success(
         next ? t('Hook "{name}" enabled', { name: hook.name }) : t('Hook "{name}" disabled', { name: hook.name }),
       );
-    } catch (e) {
-      toast.error((e as Error).message);
-    } finally {
-      setTogglingId(null);
-    }
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const togglingId = toggle.isPending ? toggle.variables.hook.id : null;
+
+  const editorBase = React.useRef<EditorState | null>(null);
+  React.useEffect(() => {
+    const row = hooksQuery.data?.hooks?.find((h) => h.id === editorBase.current?.id);
+    if (!row || !editorBase.current) return;
+    dispatch({ type: "editorRebased", base: editorBase.current, next: editorFromHook(row) });
+    editorBase.current = editorFromHook(row);
+  }, [hooksQuery.data]);
+  const editReady = hooksFresh && !loading && !toggle.isPending;
+
+  const save = useMutation({
+    mutationFn: async (editor: EditorState) => {
+      const priority = Number.parseInt(editor.priority, 10);
+      if (Number.isNaN(priority)) throw new Error(t("Priority must be an integer"));
+      const payload = {
+        name: editor.name.trim(),
+        enabled: editor.mode === "create" ? false : editor.enabled,
+        phase: editor.phase,
+        priority,
+        matchers: buildMatchers(editor),
+        source: editor.source,
+        note: editor.note.trim(),
+      };
+      if (editor.mode === "create") await api.createTrafficHook(payload);
+      else if (editor.id !== undefined) await api.updateTrafficHook(editor.id, payload);
+    },
+    onSuccess: (_, editor) => {
+      if (editor.mode === "create") toast.success(t("Hook created (disabled by default)"));
+      else if (editor.id !== undefined) toast.success(t("Hook updated"));
+      closeEditor();
+      return reloadHooks();
+    },
+  });
+
+  const openEditor = (form: EditorState) => {
+    if (!save.isPending) save.reset();
+    editorBase.current = form.mode === "edit" ? form : null;
+    dispatch({ type: "editorOpened", form });
+  };
+  const closeEditor = () => {
+    if (!save.isPending) save.reset();
+    editorBase.current = null;
+    dispatch({ type: "editorClosed" });
   };
 
-  const handleSave = async () => {
-    if (!editor) return;
-    setFormError(null);
-    const priority = Number.parseInt(editor.priority, 10);
-    if (Number.isNaN(priority)) {
-      setFormError(t("Priority must be an integer"));
-      return;
-    }
-    const payload = {
-      name: editor.name.trim(),
-      enabled: editor.mode === "create" ? false : editor.enabled,
-      phase: editor.phase,
-      priority,
-      matchers: buildMatchers(editor),
-      source: editor.source,
-      note: editor.note.trim(),
-    };
-    setSaving(true);
-    try {
-      if (editor.mode === "create") {
-        await api.createTrafficHook(payload);
-        toast.success(t("Hook created (disabled by default)"));
-      } else if (editor.id !== undefined) {
-        await api.updateTrafficHook(editor.id, payload);
-        toast.success(t("Hook updated"));
-      }
-      setEditor(null);
-      await loadHooks();
-    } catch (e) {
-      setFormError((e as Error).message);
-    } finally {
-      setSaving(false);
-    }
+  const handleSave = () => {
+    if (!editor || (editor.mode !== "create" && !editReady)) return;
+    save.mutate(editor);
   };
 
-  const handleDelete = async () => {
-    if (!deleteTarget) return;
-    setDeleting(true);
-    try {
-      await api.deleteTrafficHook(deleteTarget.id);
+  const remove = useMutation({
+    mutationFn: (hook: TamperHook) => api.deleteTrafficHook(hook.id),
+    onSuccess: () => {
       toast.success(t("Hook deleted"));
-      setDeleteTarget(null);
-      await loadHooks();
-    } catch (e) {
-      toast.error((e as Error).message);
-    } finally {
-      setDeleting(false);
-    }
+      dispatch({ type: "deleteDialogClosed" });
+      return reloadHooks();
+    },
+    onError: (e) => toast.error(e.message),
+  });
+
+  const handleDelete = () => {
+    if (deleteTarget && hooksRead.seen) remove.mutate(deleteTarget);
   };
 
-  const openVersions = async (hook: TamperHook) => {
-    setVersionsHook(hook);
-    setVersions([]);
-    setExpandedVersion(null);
-    setVersionsLoading(true);
-    try {
-      const res = await api.trafficHookVersions(hook.id);
-      setVersions(res.versions ?? []);
-    } catch (e) {
-      toast.error((e as Error).message);
-    } finally {
-      setVersionsLoading(false);
-    }
-  };
-
-  const handleRollback = async () => {
-    if (!versionsHook || !rollbackTarget) return;
-    setRollingBack(true);
-    try {
-      const updated = await api.rollbackTrafficHook(versionsHook.id, rollbackTarget.version);
+  const rollback = useMutation({
+    mutationFn: ({ hook, version }: { hook: TamperHook; version: TamperHookVersion }) =>
+      api.rollbackTrafficHook(hook.id, version.version),
+    onSuccess: (updated, { version }) => {
       toast.success(
-        t("Rolled back to v{version} (now v{current})", { version: rollbackTarget.version, current: updated.version }),
+        t("Rolled back to v{version} (now v{current})", { version: version.version, current: updated.version }),
       );
-      setRollbackTarget(null);
-      setVersionsHook(updated);
-      await loadHooks();
-      const res = await api.trafficHookVersions(updated.id);
-      setVersions(res.versions ?? []);
-    } catch (e) {
-      toast.error((e as Error).message);
-    } finally {
-      setRollingBack(false);
-    }
-  };
+      dispatch({ type: "rolledBack", hook: updated });
+      return Promise.all([
+        reloadHooks(),
+        refreshQueries(queryClient, { queryKey: queryKeys.trafficHookVersions(updated.id) }),
+      ]);
+    },
+    onError: (e) => toast.error(e.message),
+  });
 
-  const openDryRunForHook = (hook: TamperHook) => {
-    setDryRunTarget({ label: `${hook.name} (v${hook.version}, ${hook.phase})`, hookId: hook.id });
-    setDryRunError(null);
-    setDryRunResult(null);
-    setDryRunExchangeWarning(null);
+  const handleRollback = () => {
+    if (versionsHook && rollbackTarget) rollback.mutate({ hook: versionsHook, version: rollbackTarget });
   };
 
   const openDryRunForDraft = () => {
     if (!editor) return;
-    setDryRunTarget({
-      label: t("Draft: {name} ({phase})", { name: editor.name.trim() || t("untitled"), phase: editor.phase }),
-      inline: {
-        name: editor.name.trim() || "dry-run",
-        phase: editor.phase,
-        matchers: buildMatchers(editor),
-        source: editor.source,
+    dispatch({
+      type: "dryRunOpened",
+      target: {
+        label: t("Draft: {name} ({phase})", { name: editor.name.trim() || t("untitled"), phase: editor.phase }),
+        inline: {
+          name: editor.name.trim() || "dry-run",
+          phase: editor.phase,
+          matchers: buildMatchers(editor),
+          source: editor.source,
+        },
       },
     });
-    setDryRunError(null);
-    setDryRunResult(null);
-    setDryRunExchangeWarning(null);
   };
 
   const loadExchangeIntoDryRun = async (id: string) => {
     const trimmed = id.trim();
     if (!trimmed) return;
-    setDryRunLoadingExchange(true);
-    setDryRunError(null);
-    setDryRunExchangeWarning(null);
+    dispatch({ type: "exchangeLoadStarted" });
     try {
       const detail = await api.trafficExchange(trimmed);
       const matched = recentExchanges.find((ex) => ex.id === trimmed);
       const converted = exchangeDetailToDryRunIO(detail, matched?.url);
-      setDryRunMethod(converted.io.request.method);
-      setDryRunUrl(converted.io.request.url);
-      setDryRunReqHeaders(formatHeaderLines(converted.io.request.headers));
-      setDryRunReqBody(converted.io.request.body);
-      setDryRunStatus(String(converted.io.response.status));
-      setDryRunRespHeaders(formatHeaderLines(converted.io.response.headers));
-      setDryRunRespBody(converted.io.response.body);
       const warnings: string[] = [];
       if (converted.reqBinary || converted.respBinary) {
         warnings.push(t("Binary body detected; binary bodies are skipped by hooks in 0.7."));
@@ -359,21 +277,32 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
       if (converted.reqPreviewOnly || converted.respPreviewOnly) {
         warnings.push(t("Body was truncated in the recorded preview; only the inline preview was loaded."));
       }
-      if (warnings.length) setDryRunExchangeWarning(warnings.join(" "));
+      dispatch({
+        type: "exchangeLoaded",
+        input: {
+          method: converted.io.request.method,
+          url: converted.io.request.url,
+          reqHeaders: formatHeaderLines(converted.io.request.headers),
+          reqBody: converted.io.request.body,
+          status: String(converted.io.response.status),
+          respHeaders: formatHeaderLines(converted.io.response.headers),
+          respBody: converted.io.response.body,
+        },
+        warning: warnings.length ? warnings.join(" ") : null,
+      });
       toast.success(t("Loaded exchange {id}", { id: trimmed }));
     } catch (e) {
-      setDryRunError((e as Error).message);
+      dispatch({ type: "exchangeLoadFailed", error: (e as Error).message });
     } finally {
-      setDryRunLoadingExchange(false);
+      dispatch({ type: "exchangeLoadFinished" });
     }
   };
 
   const runDryRun = async () => {
     if (!dryRunTarget) return;
-    setDryRunRunning(true);
-    setDryRunError(null);
-    setDryRunResult(null);
-    const statusNum = Number.parseInt(dryRunStatus, 10);
+    dispatch({ type: "dryRunStarted" });
+    const { input } = dryRun;
+    const statusNum = Number.parseInt(input.status, 10);
     const body: TamperDryRunRequest = {
       ...(dryRunTarget.hookId
         ? { hook_id: dryRunTarget.hookId }
@@ -384,24 +313,24 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
             source: dryRunTarget.inline?.source,
           }),
       request: {
-        method: dryRunMethod.trim().toUpperCase() || "GET",
-        url: dryRunUrl.trim() || "https://example.test/",
-        headers: parseHeaderLines(dryRunReqHeaders),
-        body: dryRunReqBody,
+        method: input.method.trim().toUpperCase() || "GET",
+        url: input.url.trim() || "https://example.test/",
+        headers: parseHeaderLines(input.reqHeaders),
+        body: input.reqBody,
       },
       response: {
         status: Number.isNaN(statusNum) ? 200 : statusNum,
-        headers: parseHeaderLines(dryRunRespHeaders),
-        body: dryRunRespBody,
+        headers: parseHeaderLines(input.respHeaders),
+        body: input.respBody,
       },
     };
     try {
       const res = await api.dryRunTrafficHook(body);
-      setDryRunResult(res);
+      dispatch({ type: "dryRunSucceeded", result: res });
     } catch (e) {
-      setDryRunError((e as Error).message);
+      dispatch({ type: "dryRunFailed", error: (e as Error).message });
     } finally {
-      setDryRunRunning(false);
+      dispatch({ type: "dryRunFinished" });
     }
   };
 
@@ -418,9 +347,9 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
         </Alert>
       )}
 
-      {loadError && (
+      {listError && (
         <Alert variant="destructive" className="py-2">
-          <AlertDescription className="text-xs">{loadError}</AlertDescription>
+          <AlertDescription className="text-xs">{listError}</AlertDescription>
         </Alert>
       )}
 
@@ -431,18 +360,11 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
           )}
         </p>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" className="h-8" onClick={() => void loadHooks()} disabled={loading}>
+          <Button variant="outline" size="sm" className="h-8" onClick={() => void reloadHooks()} disabled={loading}>
             <RefreshCwIcon className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
             {t("Refresh")}
           </Button>
-          <Button
-            size="sm"
-            className="h-8"
-            onClick={() => {
-              setFormError(null);
-              setEditor(emptyEditor("request"));
-            }}
-          >
+          <Button size="sm" className="h-8" onClick={() => openEditor(emptyEditor("request"))}>
             <PlusIcon className="size-3.5" />
             {t("New hook")}
           </Button>
@@ -459,7 +381,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
               <TableHead className="w-24">{t("Version")}</TableHead>
               <TableHead className="w-24">{t("Enabled")}</TableHead>
               <TableHead className="w-44">{t("Last error")}</TableHead>
-              <TableHead className="w-48 text-right">{t("Actions")}</TableHead>
+              <TableHead className="w-48 text-end">{t("Actions")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -468,6 +390,12 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                 <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
                   <Loader2Icon className="mx-auto mb-2 size-5 animate-spin" />
                   {t("Loading hooks…")}
+                </TableCell>
+              </TableRow>
+            ) : hooksQuery.isError && !hooksQuery.data ? (
+              <TableRow>
+                <TableCell colSpan={7} className="py-10">
+                  <ReadErrorNotice error={hooksQuery.error} onRetry={() => void hooksQuery.refetch()} />
                 </TableCell>
               </TableRow>
             ) : hooks.length === 0 ? (
@@ -493,9 +421,9 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                   <TableCell>
                     <Switch
                       checked={hook.enabled}
-                      disabled={togglingId === hook.id}
+                      disabled={togglingId === hook.id || (!hook.enabled && !hooksFresh)}
                       aria-label={t("Toggle hook {name}", { name: hook.name })}
-                      onCheckedChange={(checked) => void handleToggle(hook, checked)}
+                      onCheckedChange={(checked) => toggle.mutate({ hook, next: checked })}
                     />
                   </TableCell>
                   <TableCell>
@@ -518,7 +446,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                           </Badge>
                         </TooltipTrigger>
                         <TooltipContent className="text-xs">
-                          {t("Last seen at {time}", { time: fmtDateTime(hook.last_error.at) })}
+                          {t("Last seen at {time}", { time: formatShortDateTime(hook.last_error.at) })}
                         </TooltipContent>
                       </Tooltip>
                     ) : (
@@ -528,14 +456,19 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                       </Badge>
                     )}
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-end">
                     <div className="flex items-center justify-end gap-1">
                       <Button
                         variant="ghost"
                         size="icon-xs"
                         title={t("Dry-run")}
                         aria-label={t("Dry-run")}
-                        onClick={() => openDryRunForHook(hook)}
+                        onClick={() =>
+                          dispatch({
+                            type: "dryRunOpened",
+                            target: { label: `${hook.name} (v${hook.version}, ${hook.phase})`, hookId: hook.id },
+                          })
+                        }
                       >
                         <PlayIcon className="size-3.5" />
                       </Button>
@@ -544,7 +477,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         size="icon-xs"
                         title={t("Versions")}
                         aria-label={t("Versions")}
-                        onClick={() => void openVersions(hook)}
+                        onClick={() => dispatch({ type: "versionsOpened", hook: hook })}
                       >
                         <HistoryIcon className="size-3.5" />
                       </Button>
@@ -553,10 +486,8 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         size="icon-xs"
                         title={t("Edit")}
                         aria-label={t("Edit")}
-                        onClick={() => {
-                          setFormError(null);
-                          setEditor(editorFromHook(hook));
-                        }}
+                        onClick={() => openEditor(editorFromHook(hook))}
+                        disabled={!editReady}
                       >
                         <PencilIcon className="size-3.5" />
                       </Button>
@@ -566,7 +497,8 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         title={t("Delete")}
                         aria-label={t("Delete")}
                         className="text-destructive hover:text-destructive"
-                        onClick={() => setDeleteTarget(hook)}
+                        disabled={!hooksRead.seen}
+                        onClick={() => dispatch({ type: "deleteRequested", hook })}
                       >
                         <Trash2Icon className="size-3.5" />
                       </Button>
@@ -583,10 +515,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
       <Dialog
         open={editor !== null}
         onOpenChange={(open) => {
-          if (!open) {
-            setEditor(null);
-            setFormError(null);
-          }
+          if (!open && !save.isPending) closeEditor();
         }}
       >
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">
@@ -601,10 +530,15 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
 
           {editor && (
             <div className="space-y-4 py-2">
-              {formError && (
+              {editor.mode === "edit" && hooksQuery.isError && (
+                <ReadErrorNotice error={hooksQuery.error} onRetry={() => void hooksQuery.refetch()} />
+              )}
+              {save.error && (
                 <Alert variant="destructive">
                   <AlertTriangleIcon className="size-4" />
-                  <AlertDescription className="font-mono text-xs whitespace-pre-wrap">{formError}</AlertDescription>
+                  <AlertDescription className="font-mono text-xs whitespace-pre-wrap">
+                    {save.error.message}
+                  </AlertDescription>
                 </Alert>
               )}
 
@@ -615,7 +549,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                     id="hook-name"
                     value={editor.name}
                     placeholder="sign-api-requests"
-                    onChange={(e) => setEditor({ ...editor, name: e.target.value })}
+                    onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { name: e.target.value } })}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -628,14 +562,16 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         editor.mode === "create" &&
                         (editor.source.trim() === DEFAULT_REQUEST_HOOK_SOURCE.trim() ||
                           editor.source.trim() === DEFAULT_RESPONSE_HOOK_SOURCE.trim());
-                      setEditor({
-                        ...editor,
-                        phase: nextPhase,
-                        source: shouldSwapTemplate
-                          ? nextPhase === "response"
-                            ? DEFAULT_RESPONSE_HOOK_SOURCE
-                            : DEFAULT_REQUEST_HOOK_SOURCE
-                          : editor.source,
+                      dispatch({
+                        type: "editorFieldsChanged",
+                        patch: {
+                          phase: nextPhase,
+                          source: shouldSwapTemplate
+                            ? nextPhase === "response"
+                              ? DEFAULT_RESPONSE_HOOK_SOURCE
+                              : DEFAULT_REQUEST_HOOK_SOURCE
+                            : editor.source,
+                        },
                       });
                     }}
                   >
@@ -654,7 +590,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                     id="hook-priority"
                     type="number"
                     value={editor.priority}
-                    onChange={(e) => setEditor({ ...editor, priority: e.target.value })}
+                    onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { priority: e.target.value } })}
                   />
                 </div>
               </div>
@@ -665,7 +601,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                   id="hook-note"
                   value={editor.note}
                   placeholder={t("Optional operator note")}
-                  onChange={(e) => setEditor({ ...editor, note: e.target.value })}
+                  onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { note: e.target.value } })}
                 />
               </div>
 
@@ -684,7 +620,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                       className="h-8 font-mono text-xs"
                       value={editor.methods}
                       placeholder="POST, PUT"
-                      onChange={(e) => setEditor({ ...editor, methods: e.target.value })}
+                      onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { methods: e.target.value } })}
                     />
                   </div>
                   <div className="space-y-1">
@@ -696,7 +632,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                       className="h-8 font-mono text-xs"
                       value={editor.host}
                       placeholder="*.example.test"
-                      onChange={(e) => setEditor({ ...editor, host: e.target.value })}
+                      onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { host: e.target.value } })}
                     />
                   </div>
                   <div className="space-y-1">
@@ -708,7 +644,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                       className="h-8 font-mono text-xs"
                       value={editor.urlRegex}
                       placeholder="^/api/v1/"
-                      onChange={(e) => setEditor({ ...editor, urlRegex: e.target.value })}
+                      onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { urlRegex: e.target.value } })}
                     />
                   </div>
                   <div className="space-y-1">
@@ -720,7 +656,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                       className="h-8 font-mono text-xs"
                       value={editor.bodyRegex}
                       placeholder="token"
-                      onChange={(e) => setEditor({ ...editor, bodyRegex: e.target.value })}
+                      onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { bodyRegex: e.target.value } })}
                     />
                   </div>
                 </div>
@@ -734,7 +670,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                     className="font-mono text-xs"
                     value={editor.headers}
                     placeholder={"Content-Type: application/json\nX-Api-Key"}
-                    onChange={(e) => setEditor({ ...editor, headers: e.target.value })}
+                    onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { headers: e.target.value } })}
                   />
                 </div>
 
@@ -749,7 +685,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         className="h-8 font-mono text-xs"
                         value={editor.status}
                         placeholder="200, 2xx"
-                        onChange={(e) => setEditor({ ...editor, status: e.target.value })}
+                        onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { status: e.target.value } })}
                       />
                     </div>
                     <div className="space-y-1">
@@ -760,7 +696,9 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         id="m-resp-body"
                         className="h-8 font-mono text-xs"
                         value={editor.respBodyRegex}
-                        onChange={(e) => setEditor({ ...editor, respBodyRegex: e.target.value })}
+                        onChange={(e) =>
+                          dispatch({ type: "editorFieldsChanged", patch: { respBodyRegex: e.target.value } })
+                        }
                       />
                     </div>
                     <div className="space-y-1 sm:col-span-2">
@@ -773,7 +711,9 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         className="font-mono text-xs"
                         value={editor.respHeaders}
                         placeholder="Content-Type: application/json"
-                        onChange={(e) => setEditor({ ...editor, respHeaders: e.target.value })}
+                        onChange={(e) =>
+                          dispatch({ type: "editorFieldsChanged", patch: { respHeaders: e.target.value } })
+                        }
                       />
                     </div>
                   </div>
@@ -793,10 +733,12 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                     size="sm"
                     className="h-6 px-2 text-xs"
                     onClick={() =>
-                      setEditor({
-                        ...editor,
-                        source:
-                          editor.phase === "response" ? DEFAULT_RESPONSE_HOOK_SOURCE : DEFAULT_REQUEST_HOOK_SOURCE,
+                      dispatch({
+                        type: "editorFieldsChanged",
+                        patch: {
+                          source:
+                            editor.phase === "response" ? DEFAULT_RESPONSE_HOOK_SOURCE : DEFAULT_REQUEST_HOOK_SOURCE,
+                        },
                       })
                     }
                   >
@@ -809,7 +751,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                   spellCheck={false}
                   className="font-mono text-xs leading-relaxed"
                   value={editor.source}
-                  onChange={(e) => setEditor({ ...editor, source: e.target.value })}
+                  onChange={(e) => dispatch({ type: "editorFieldsChanged", patch: { source: e.target.value } })}
                 />
                 <p className="text-xs text-muted-foreground">
                   {editor.phase === "response"
@@ -826,11 +768,15 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
               {t("Dry-run draft")}
             </Button>
             <div className="flex items-center gap-2">
-              <Button type="button" variant="outline" onClick={() => setEditor(null)} disabled={saving}>
+              <Button type="button" variant="outline" onClick={closeEditor} disabled={save.isPending}>
                 {t("Cancel")}
               </Button>
-              <Button type="button" onClick={() => void handleSave()} disabled={saving}>
-                {saving && <Loader2Icon className="size-3.5 animate-spin" />}
+              <Button
+                type="button"
+                onClick={handleSave}
+                disabled={save.isPending || (editor?.mode !== "create" && !editReady)}
+              >
+                {save.isPending && <Loader2Icon className="size-3.5 animate-spin" />}
                 {editor?.mode === "edit" ? t("Save changes") : t("Create hook")}
               </Button>
             </div>
@@ -839,7 +785,10 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
       </Dialog>
 
       {/* Delete confirmation */}
-      <AlertDialog open={deleteTarget !== null} onOpenChange={(open) => !open && setDeleteTarget(null)}>
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => !open && dispatch({ type: "deleteDialogClosed" })}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("Delete tampering hook?")}</AlertDialogTitle>
@@ -850,16 +799,16 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>{t("Cancel")}</AlertDialogCancel>
+            <AlertDialogCancel disabled={remove.isPending}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={(e) => {
                 e.preventDefault();
-                void handleDelete();
+                handleDelete();
               }}
-              disabled={deleting}
+              disabled={remove.isPending}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              {deleting && <Loader2Icon className="size-3.5 animate-spin" />}
+              {remove.isPending && <Loader2Icon className="size-3.5 animate-spin" />}
               {t("Delete")}
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -867,7 +816,10 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
       </AlertDialog>
 
       {/* Versions Sheet */}
-      <Sheet open={versionsHook !== null} onOpenChange={(open) => !open && setVersionsHook(null)}>
+      <Sheet
+        open={versionsHook !== null}
+        onOpenChange={(open) => !open && dispatch({ type: "versionHistoryChanged", patch: { hook: null } })}
+      >
         <SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
           <SheetHeader>
             <SheetTitle>{t("Versions: {name}", { name: versionsHook?.name ?? "" })}</SheetTitle>
@@ -877,17 +829,22 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
           </SheetHeader>
 
           <div className="mt-4 space-y-3">
-            {versionsLoading ? (
+            {versionsQuery.isError && (
+              <ReadErrorNotice error={versionsQuery.error} onRetry={() => void versionsQuery.refetch()} />
+            )}
+            {versionsQuery.isPending ? (
               <div className="py-10 text-center text-sm text-muted-foreground">
                 <Loader2Icon className="mx-auto mb-2 size-5 animate-spin" />
                 {t("Loading versions…")}
               </div>
             ) : versions.length === 0 ? (
-              <div className="py-8 text-center text-sm text-muted-foreground">{t("No stored versions.")}</div>
+              versionsQuery.isSuccess && (
+                <div className="py-8 text-center text-sm text-muted-foreground">{t("No stored versions.")}</div>
+              )
             ) : (
               versions.map((v) => {
                 const isCurrent = versionsHook?.version === v.version;
-                const isExpanded = expandedVersion === v.version;
+                const isExpanded = versionHistory.expanded === v.version;
                 return (
                   <Card key={v.id} className="space-y-2 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -903,7 +860,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                           {t("prio {n}", { n: v.priority })} · {v.source_sha256.slice(0, 12)}
                         </span>
                       </div>
-                      <span className="text-xs text-muted-foreground">{fmtDateTime(v.created_at)}</span>
+                      <span className="text-xs text-muted-foreground">{formatShortDateTime(v.created_at)}</span>
                     </div>
                     {v.note && <p className="text-xs text-muted-foreground">{v.note}</p>}
                     <div className="flex items-center justify-between gap-2 pt-1">
@@ -911,7 +868,12 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                         variant="ghost"
                         size="sm"
                         className="h-7 px-2 text-xs"
-                        onClick={() => setExpandedVersion(isExpanded ? null : v.version)}
+                        onClick={() =>
+                          dispatch({
+                            type: "versionHistoryChanged",
+                            patch: { expanded: isExpanded ? null : v.version },
+                          })
+                        }
                       >
                         <Code2Icon className="size-3.5" />
                         {isExpanded ? t("Hide source") : t("View source")}
@@ -921,7 +883,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                           variant="outline"
                           size="sm"
                           className="h-7 px-2.5 text-xs"
-                          onClick={() => setRollbackTarget(v)}
+                          onClick={() => dispatch({ type: "versionHistoryChanged", patch: { rollbackTarget: v } })}
                         >
                           <RotateCcwIcon className="size-3.5" />
                           {t("Rollback to v{version}", { version: v.version })}
@@ -942,7 +904,10 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
       </Sheet>
 
       {/* Rollback confirmation */}
-      <AlertDialog open={rollbackTarget !== null} onOpenChange={(open) => !open && setRollbackTarget(null)}>
+      <AlertDialog
+        open={rollbackTarget !== null}
+        onOpenChange={(open) => !open && dispatch({ type: "versionHistoryChanged", patch: { rollbackTarget: null } })}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
@@ -956,15 +921,15 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={rollingBack}>{t("Cancel")}</AlertDialogCancel>
+            <AlertDialogCancel disabled={rollback.isPending}>{t("Cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={(e) => {
                 e.preventDefault();
-                void handleRollback();
+                handleRollback();
               }}
-              disabled={rollingBack}
+              disabled={rollback.isPending || !hooksFresh}
             >
-              {rollingBack && <Loader2Icon className="size-3.5 animate-spin" />}
+              {rollback.isPending && <Loader2Icon className="size-3.5 animate-spin" />}
               {t("Rollback")}
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -972,7 +937,10 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
       </AlertDialog>
 
       {/* Dry-run Sheet */}
-      <Sheet open={dryRunTarget !== null} onOpenChange={(open) => !open && setDryRunTarget(null)}>
+      <Sheet
+        open={dryRunTarget !== null}
+        onOpenChange={(open) => !open && dispatch({ type: "dryRunChanged", patch: { target: null } })}
+      >
         <SheetContent className="w-full overflow-y-auto sm:max-w-3xl">
           <SheetHeader>
             <SheetTitle>{t("Dry-run: {target}", { target: dryRunTarget?.label ?? "" })}</SheetTitle>
@@ -984,7 +952,12 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
           </SheetHeader>
 
           <div className="mt-4 space-y-4">
-            <Tabs value={dryRunInputMode} onValueChange={(v) => setDryRunInputMode(v as "synthetic" | "exchange")}>
+            <Tabs
+              value={dryRun.inputMode}
+              onValueChange={(v) =>
+                dispatch({ type: "dryRunChanged", patch: { inputMode: v as "synthetic" | "exchange" } })
+              }
+            >
               <TabsList className="grid w-full grid-cols-2">
                 <TabsTrigger value="exchange">{t("From exchange ID")}</TabsTrigger>
                 <TabsTrigger value="synthetic">{t("Synthetic input")}</TabsTrigger>
@@ -999,9 +972,9 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                     <Input
                       id="dryrun-ex-id"
                       className="h-8 font-mono text-xs"
-                      value={dryRunExchangeId}
+                      value={dryRun.exchangeId}
                       placeholder={t("Paste a recorded exchange ID")}
-                      onChange={(e) => setDryRunExchangeId(e.target.value)}
+                      onChange={(e) => dispatch({ type: "dryRunChanged", patch: { exchangeId: e.target.value } })}
                     />
                   </div>
                   <Button
@@ -1009,10 +982,10 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                     variant="outline"
                     size="sm"
                     className="h-8"
-                    disabled={dryRunLoadingExchange || !dryRunExchangeId.trim()}
-                    onClick={() => void loadExchangeIntoDryRun(dryRunExchangeId)}
+                    disabled={dryRun.loadingExchange || !dryRun.exchangeId.trim()}
+                    onClick={() => void loadExchangeIntoDryRun(dryRun.exchangeId)}
                   >
-                    {dryRunLoadingExchange && <Loader2Icon className="size-3.5 animate-spin" />}
+                    {dryRun.loadingExchange && <Loader2Icon className="size-3.5 animate-spin" />}
                     {t("Load exchange")}
                   </Button>
                 </div>
@@ -1023,7 +996,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                     <Select
                       value=""
                       onValueChange={(id) => {
-                        setDryRunExchangeId(id);
+                        dispatch({ type: "dryRunChanged", patch: { exchangeId: id } });
                         void loadExchangeIntoDryRun(id);
                       }}
                     >
@@ -1042,10 +1015,10 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                   </div>
                 )}
 
-                {dryRunExchangeWarning && (
+                {dryRun.exchangeWarning && (
                   <Alert className="border-amber-500/40 bg-amber-500/10 py-2">
                     <AlertTriangleIcon className="size-4 text-amber-500" />
-                    <AlertDescription className="text-xs">{dryRunExchangeWarning}</AlertDescription>
+                    <AlertDescription className="text-xs">{dryRun.exchangeWarning}</AlertDescription>
                   </Alert>
                 )}
               </TabsContent>
@@ -1064,30 +1037,30 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                 <div className="flex gap-2">
                   <Input
                     className="h-8 w-24 font-mono text-xs"
-                    value={dryRunMethod}
-                    onChange={(e) => setDryRunMethod(e.target.value)}
+                    value={dryRun.input.method}
+                    onChange={(e) => dispatch({ type: "dryRunInputChanged", patch: { method: e.target.value } })}
                     aria-label={t("Method")}
                   />
                   <Input
                     className="h-8 flex-1 font-mono text-xs"
-                    value={dryRunUrl}
-                    onChange={(e) => setDryRunUrl(e.target.value)}
+                    value={dryRun.input.url}
+                    onChange={(e) => dispatch({ type: "dryRunInputChanged", patch: { url: e.target.value } })}
                     aria-label={t("URL")}
                   />
                 </div>
                 <Textarea
                   rows={3}
                   className="font-mono text-xs"
-                  value={dryRunReqHeaders}
+                  value={dryRun.input.reqHeaders}
                   placeholder="Header: value"
-                  onChange={(e) => setDryRunReqHeaders(e.target.value)}
+                  onChange={(e) => dispatch({ type: "dryRunInputChanged", patch: { reqHeaders: e.target.value } })}
                 />
                 <Textarea
                   rows={3}
                   className="font-mono text-xs"
-                  value={dryRunReqBody}
+                  value={dryRun.input.reqBody}
                   placeholder={t("Request body")}
-                  onChange={(e) => setDryRunReqBody(e.target.value)}
+                  onChange={(e) => dispatch({ type: "dryRunInputChanged", patch: { reqBody: e.target.value } })}
                 />
               </div>
 
@@ -1096,56 +1069,56 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                 <Input
                   className="h-8 w-28 font-mono text-xs"
                   type="number"
-                  value={dryRunStatus}
-                  onChange={(e) => setDryRunStatus(e.target.value)}
+                  value={dryRun.input.status}
+                  onChange={(e) => dispatch({ type: "dryRunInputChanged", patch: { status: e.target.value } })}
                   aria-label={t("Status")}
                 />
                 <Textarea
                   rows={3}
                   className="font-mono text-xs"
-                  value={dryRunRespHeaders}
+                  value={dryRun.input.respHeaders}
                   placeholder="Header: value"
-                  onChange={(e) => setDryRunRespHeaders(e.target.value)}
+                  onChange={(e) => dispatch({ type: "dryRunInputChanged", patch: { respHeaders: e.target.value } })}
                 />
                 <Textarea
                   rows={3}
                   className="font-mono text-xs"
-                  value={dryRunRespBody}
+                  value={dryRun.input.respBody}
                   placeholder={t("Response body")}
-                  onChange={(e) => setDryRunRespBody(e.target.value)}
+                  onChange={(e) => dispatch({ type: "dryRunInputChanged", patch: { respBody: e.target.value } })}
                 />
               </div>
             </div>
 
             <div className="flex justify-end">
-              <Button type="button" size="sm" onClick={() => void runDryRun()} disabled={dryRunRunning}>
-                {dryRunRunning ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
+              <Button type="button" size="sm" onClick={() => void runDryRun()} disabled={dryRun.running}>
+                {dryRun.running ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
                 {t("Run dry-run")}
               </Button>
             </div>
 
-            {dryRunError && (
+            {dryRun.error && (
               <Alert variant="destructive">
                 <AlertTriangleIcon className="size-4" />
-                <AlertDescription className="font-mono text-xs whitespace-pre-wrap">{dryRunError}</AlertDescription>
+                <AlertDescription className="font-mono text-xs whitespace-pre-wrap">{dryRun.error}</AlertDescription>
               </Alert>
             )}
 
-            {dryRunResult && (
+            {dryRun.result && (
               <div className="space-y-3 border-t pt-3">
                 <div className="flex items-center justify-between">
                   <span className="text-sm font-medium">{t("Dry-run result")}</span>
-                  <Badge variant={dryRunResult.changed ? "default" : "secondary"}>
-                    {dryRunResult.changed ? t("Modified") : t("Unchanged")}
+                  <Badge variant={dryRun.result.changed ? "default" : "secondary"}>
+                    {dryRun.result.changed ? t("Modified") : t("Unchanged")}
                   </Badge>
                 </div>
 
                 {/* Trace lines */}
                 <div className="space-y-1.5">
                   <div className="text-xs font-medium text-muted-foreground">
-                    {t("Trace lines ({count})", { count: dryRunResult.lines?.length ?? 0 })}
+                    {t("Trace lines ({count})", { count: dryRun.result.lines?.length ?? 0 })}
                   </div>
-                  {!dryRunResult.lines || dryRunResult.lines.length === 0 ? (
+                  {!dryRun.result.lines || dryRun.result.lines.length === 0 ? (
                     <p className="text-xs text-muted-foreground">
                       {t("No trace lines recorded (matcher did not match or hook made no changes).")}
                     </p>
@@ -1161,7 +1134,7 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                           </TableRow>
                         </TableHeader>
                         <TableBody>
-                          {dryRunResult.lines.map((line, idx) => {
+                          {dryRun.result.lines.map((line, idx) => {
                             const masked = isTraceLineMasked(line);
                             const decodedAfter = decodeTraceAfter(line.After);
                             return (
@@ -1223,13 +1196,13 @@ export function TamperHooksPanel({ recentExchanges = [] }: { recentExchanges?: T
                   <div className="space-y-1">
                     <div className="text-xs font-medium text-muted-foreground">{t("Resulting request")}</div>
                     <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs">
-                      {`${dryRunResult.request.method} ${dryRunResult.request.url}\n${formatHeaderLines(dryRunResult.request.headers)}${dryRunResult.request.body ? `\n\n${dryRunResult.request.body}` : ""}`}
+                      {`${dryRun.result.request.method} ${dryRun.result.request.url}\n${formatHeaderLines(dryRun.result.request.headers)}${dryRun.result.request.body ? `\n\n${dryRun.result.request.body}` : ""}`}
                     </pre>
                   </div>
                   <div className="space-y-1">
                     <div className="text-xs font-medium text-muted-foreground">{t("Resulting response")}</div>
                     <pre className="max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs">
-                      {`HTTP ${dryRunResult.response.status}\n${formatHeaderLines(dryRunResult.response.headers)}${dryRunResult.response.body ? `\n\n${dryRunResult.response.body}` : ""}`}
+                      {`HTTP ${dryRun.result.response.status}\n${formatHeaderLines(dryRun.result.response.headers)}${dryRun.result.response.body ? `\n\n${dryRun.result.response.body}` : ""}`}
                     </pre>
                   </div>
                 </div>

@@ -7,6 +7,7 @@ import (
 )
 
 func TestTaskLifecycleSnapshotCopiesContextSlices(t *testing.T) {
+	t.Parallel()
 	task := &Task{
 		Status:        "running",
 		SourceTaskIDs: []int64{11, 12},
@@ -44,6 +45,7 @@ func TestTaskLifecycleSnapshotCopiesContextSlices(t *testing.T) {
 }
 
 func TestTaskLifecycleSnapshotConcurrentConsistency(t *testing.T) {
+	t.Parallel()
 	task := &Task{}
 	writeState := func(generation int64, queued bool) {
 		task.updateLifecycle(func(state *taskLifecycleState) {
@@ -62,24 +64,20 @@ func TestTaskLifecycleSnapshotConcurrentConsistency(t *testing.T) {
 	writeState(1, true)
 
 	var wg sync.WaitGroup
-	for writer := 0; writer < 4; writer++ {
+	for writer := range 4 {
 		writer := writer
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := 1; i <= 1000; i++ {
 				generation := int64(writer*1000 + i)
 				writeState(generation, generation%2 == 0)
 			}
-		}()
+		})
 	}
 
 	errCh := make(chan error, 4)
-	for reader := 0; reader < 4; reader++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 1000; i++ {
+	for range 4 {
+		wg.Go(func() {
+			for range 1000 {
 				state := task.lifecycleSnapshot()
 				if state.Queued == state.Paused {
 					errCh <- fmt.Errorf("queued=%v paused=%v", state.Queued, state.Paused)
@@ -99,7 +97,7 @@ func TestTaskLifecycleSnapshotConcurrentConsistency(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errCh)

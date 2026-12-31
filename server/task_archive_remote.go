@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,6 +117,11 @@ func (s *Server) recoverRemoteArchiveJournal(name string) error {
 	}
 	switch j.Operation {
 	case "upload":
+		// An active archive may have lost its commit reply. Let the archive
+		// worker or startup recovery resolve it before discarding either copy.
+		if item != nil && item.State == pgdb.Archiving {
+			return nil
+		}
 		if item == nil || item.ArchivePath != j.URI {
 			if err := s.archiveStore.Delete(s.ctx, j.URI); err != nil {
 				return err
@@ -157,7 +162,7 @@ func (s *Server) deleteRemoteTaskArchive(job *pgdb.TaskArchive) error {
 	}
 	if err := s.recoverRemoteArchiveJournal(journal); err != nil {
 		// The task is gone; the durable outbox retries the remaining object cleanup.
-		log.Printf("[task-archive] archive %d deleted; remote cleanup pending: %v", job.ID, err)
+		slog.Warn("[task-archive] archive deleted, remote cleanup pending", "archive_id", job.ID, "err", err)
 	}
 	return nil
 }

@@ -1,6 +1,9 @@
 package db
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // AssetInterceptRule is one row of asset_intercept_rules — a global asset
 // blocklist entry. Unlike intercept_rules (which matches tool name / input),
@@ -9,7 +12,7 @@ import "time"
 type AssetInterceptRule struct {
 	ID      int64  `json:"id"`
 	Enabled bool   `json:"enabled"`
-	Kind    string `json:"kind"` // exact_domain|exact_ip|exact_url|fuzzy_domain|fuzzy_ip|fuzzy_url|cidr
+	Kind    string `json:"kind"` // exact_domain|exact_ip|exact_url|domain_suffix|fuzzy_domain|fuzzy_ip|fuzzy_url|cidr
 	Pattern string `json:"pattern"`
 	Note    string `json:"note"`
 	Builtin bool   `json:"builtin"`
@@ -30,7 +33,16 @@ func scanAssetInterceptRule(row interface{ Scan(...any) error }) (AssetIntercept
 
 // ListAssetInterceptRules returns all rules, built-ins first then newest first.
 func (d *DB) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
-	rows, err := d.Query(`SELECT ` + assetInterceptRuleCols + ` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
+	return d.ListAssetInterceptRulesContext(context.Background())
+}
+
+// ListAssetInterceptRulesContext is ListAssetInterceptRules honoring ctx
+// cancellation and deadlines.
+func (d *DB) ListAssetInterceptRulesContext(ctx context.Context) ([]AssetInterceptRule, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+assetInterceptRuleCols+` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
 	if err != nil {
 		return nil, err
 	}

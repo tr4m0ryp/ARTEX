@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -168,7 +169,7 @@ func openTaskDeleteTestDB(t *testing.T, dsn string) (*DB, int) {
 	if err := sqlDB.QueryRow(`SELECT pg_backend_pid()`).Scan(&pid); err != nil {
 		t.Fatal(err)
 	}
-	return &DB{sqlDB}, pid
+	return &DB{DB: sqlDB}, pid
 }
 
 func waitForTaskDeleteBlock(observer *DB, pid int, done <-chan error) error {
@@ -201,10 +202,5 @@ func waitForTaskDeleteResult(done <-chan error) error {
 }
 
 func containsDeleteHost(hosts []string, want string) bool {
-	for _, host := range hosts {
-		if host == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(hosts, want)
 }

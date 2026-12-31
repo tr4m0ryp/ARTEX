@@ -2,8 +2,10 @@
 
 import * as React from "react";
 
+import { useQuery } from "@tanstack/react-query";
 import { BarChart3Icon, ChevronLeftIcon, ChevronRightIcon, Loader2Icon, SearchIcon, TerminalIcon } from "lucide-react";
 
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -12,27 +14,24 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useRecordHistory } from "@/hooks/use-record-history";
+import { t } from "@/i18n";
 import { api } from "@/lib/api";
-import type { CommandRecord, ToolStat } from "@/lib/types";
+import { formatShortDateTime } from "@/lib/format";
+import { queryKeys } from "@/lib/query/keys";
+import type { CommandRecord } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { intlLocale, t } from "@/i18n";
 
-function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString(intlLocale, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
+import { commandsPageReducer, initialCommandsPageState } from "./_state/commands-page.reducer";
 
 // toolInput renders a tool's raw input for display. Bash's {"command":"..."} is
-// unwrapped to the bare command; other tools show their pretty-printed JSON args.
-function toolInput(raw: string): string {
+// unwrapped to the bare command and py_exec's {"code":"..."} to the code; other
+// tools show their pretty-printed JSON args.
+function toolInput(tool: string, raw: string): string {
   try {
     const obj = JSON.parse(raw);
     if (obj && typeof obj.command === "string") return obj.command;
+    if (tool === "py_exec" && obj && typeof obj.code === "string") return obj.code;
     return JSON.stringify(obj, null, 2);
   } catch {
     /* not JSON */
@@ -51,76 +50,55 @@ const PAGE_SIZES = [25, 50, 100];
 const CMD_MAX_LEN = 80;
 
 export default function CommandsPage() {
-  const [page, setPage] = React.useState(0);
-  const [size, setSize] = React.useState(50);
-  const [query, setQuery] = React.useState("");
-  const [queryQ, setQueryQ] = React.useState("");
-  const [taskFilter, setTaskFilter] = React.useState("");
+  const [state, dispatch] = React.useReducer(commandsPageReducer, initialCommandsPageState);
+  const { filters, pagination, stats } = state;
+  const { page, size } = pagination;
+  const filterParams = { task: filters.task || undefined, q: filters.debouncedQuery || undefined };
+  const listQuery = useQuery({
+    queryKey: queryKeys.commands({ ...filterParams, page, size }),
+    queryFn: () => api.commands({ ...filterParams, page, size }),
+    placeholderData: (previous, previousQuery) => {
+      const q = previousQuery?.queryKey[1];
+      return q?.task === filterParams.task && q?.q === filterParams.q ? previous : undefined;
+    },
+  });
+  const commands = (!listQuery.isError && listQuery.data?.commands) || [];
+  const total = (!listQuery.isError && listQuery.data?.total) || 0;
+  const loading = listQuery.isFetching;
 
-  const [commands, setCommands] = React.useState<CommandRecord[]>([]);
-  const [total, setTotal] = React.useState(0);
-  const [loading, setLoading] = React.useState(false);
-
-  // Per-tool call counts. Fetched only when the dialog opens (one extra aggregate query, no need to pay for it on every page turn).
-  const [statsOpen, setStatsOpen] = React.useState(false);
-  const [stats, setStats] = React.useState<ToolStat[]>([]);
-  const [statsLoading, setStatsLoading] = React.useState(false);
-
-  // Selected execution is rendered in a right-side detail sheet.
-  const [selected, setSelected] = React.useState<CommandRecord | null>(null);
+  // Selected execution is tracked in the URL (back/forward) and synced into the reducer.
+  const [urlSelected, setUrlSelected] = useRecordHistory<CommandRecord>("command", commands);
+  React.useEffect(() => {
+    dispatch({ type: "selected", command: urlSelected });
+  }, [urlSelected]);
+  const selected = urlSelected;
+  const selectCommand = React.useCallback(
+    (command: CommandRecord | null) => {
+      setUrlSelected(command);
+      dispatch({ type: "selected", command });
+    },
+    [setUrlSelected],
+  );
 
   // Debounce search input.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the reducer reads the latest query; re-arm on every keystroke.
   React.useEffect(() => {
-    const t = setTimeout(() => setQueryQ(query.trim()), 300);
+    const t = setTimeout(() => dispatch({ type: "queryDebounced" }), 300);
     return () => clearTimeout(t);
-  }, [query]);
-
-  // Reset page on filter change.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: every filter change intentionally resets pagination.
-  React.useEffect(() => {
-    setPage(0);
-  }, [queryQ, taskFilter, size]);
-
-  // Load data.
-  React.useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    api
-      .commands({ task: taskFilter || undefined, q: queryQ || undefined, page, size })
-      .then((r) => {
-        if (!alive) return;
-        setCommands(r.commands ?? []);
-        setTotal(r.total ?? 0);
-      })
-      .catch(() => {
-        if (!alive) return;
-        setCommands([]);
-        setTotal(0);
-      })
-      .finally(() => alive && setLoading(false));
-    return () => {
-      alive = false;
-    };
-  }, [page, size, queryQ, taskFilter]);
+  }, [filters.query]);
 
   // Stats follow the filters and describe the same set of records as the table (without pagination).
-  React.useEffect(() => {
-    if (!statsOpen) return;
-    let alive = true;
-    setStatsLoading(true);
-    api
-      .commandStats({ task: taskFilter || undefined, q: queryQ || undefined })
-      .then((r) => alive && setStats(r.stats ?? []))
-      .catch(() => alive && setStats([]))
-      .finally(() => alive && setStatsLoading(false));
-    return () => {
-      alive = false;
-    };
-  }, [statsOpen, queryQ, taskFilter]);
+  const statsQuery = useQuery({
+    queryKey: queryKeys.commandStats(filterParams),
+    queryFn: () => api.commandStats(filterParams),
+    enabled: stats.open,
+  });
+  const statsItems = (!statsQuery.isError && statsQuery.data?.stats) || [];
+  const statsLoading = statsQuery.isFetching;
 
-  const statsTotal = stats.reduce((n, s) => n + s.total, 0);
-  const statsErrors = stats.reduce((n, s) => n + s.errors, 0);
-  const statsMax = stats.reduce((n, s) => Math.max(n, s.total), 0);
+  const statsTotal = statsItems.reduce((n, s) => n + s.total, 0);
+  const statsErrors = statsItems.reduce((n, s) => n + s.errors, 0);
+  const statsMax = statsItems.reduce((n, s) => Math.max(n, s.total), 0);
   const totalPages = Math.max(1, Math.ceil(total / size));
   const rangeStart = total === 0 ? 0 : page * size + 1;
   const rangeEnd = page * size + commands.length;
@@ -139,22 +117,27 @@ export default function CommandsPage() {
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative max-w-sm flex-1">
-          <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+          <SearchIcon className="absolute top-1/2 start-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             placeholder={t("Search tools / arguments...")}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            className="h-8 pl-8"
+            aria-label={t("Search tools / arguments...")}
+            value={filters.query}
+            onChange={(e) => dispatch({ type: "queryChanged", query: e.target.value })}
+            className="h-8 ps-8"
           />
         </div>
         <Input
           placeholder={t("Task ID")}
+          aria-label={t("Task ID")}
           className="h-8 w-28"
-          value={taskFilter}
-          onChange={(e) => setTaskFilter(e.target.value.replace(/\D/g, ""))}
+          value={filters.task}
+          onChange={(e) => dispatch({ type: "taskFilterChanged", task: e.target.value })}
         />
-        <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-          <SelectTrigger size="sm" className="w-28">
+        <Select
+          value={String(size)}
+          onValueChange={(v) => dispatch({ type: "pagination/sizeChanged", size: Number(v) })}
+        >
+          <SelectTrigger size="sm" className="w-28" aria-label={t("Rows per page")}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -166,12 +149,17 @@ export default function CommandsPage() {
           </SelectContent>
         </Select>
 
-        <Button variant="outline" size="sm" className="h-8" onClick={() => setStatsOpen(true)}>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          onClick={() => dispatch({ type: "statsOpenChanged", open: true })}
+        >
           <BarChart3Icon className="size-4" />
           {t("Stats")}
         </Button>
 
-        <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
+        <div className="ms-auto flex items-center gap-2 text-xs text-muted-foreground">
           <span className="tabular-nums">
             {rangeStart}–{rangeEnd} / {total}
           </span>
@@ -180,7 +168,8 @@ export default function CommandsPage() {
             size="icon"
             className="size-8"
             disabled={page <= 0}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
+            aria-label={t("Previous page")}
+            onClick={() => dispatch({ type: "pagination/pageChanged", page: page - 1 })}
           >
             <ChevronLeftIcon />
           </Button>
@@ -192,7 +181,8 @@ export default function CommandsPage() {
             size="icon"
             className="size-8"
             disabled={page + 1 >= totalPages}
-            onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+            aria-label={t("Next page")}
+            onClick={() => dispatch({ type: "pagination/pageChanged", page: Math.min(totalPages - 1, page + 1) })}
           >
             <ChevronRightIcon />
           </Button>
@@ -221,6 +211,12 @@ export default function CommandsPage() {
                       <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
                     </TableCell>
                   </TableRow>
+                ) : listQuery.isError ? (
+                  <TableRow>
+                    <TableCell colSpan={6} className="py-12">
+                      <ReadErrorNotice error={listQuery.error} onRetry={() => void listQuery.refetch()} />
+                    </TableCell>
+                  </TableRow>
                 ) : commands.length === 0 ? (
                   <TableRow>
                     <TableCell colSpan={6} className="py-12 text-center text-sm text-muted-foreground">
@@ -232,10 +228,10 @@ export default function CommandsPage() {
                     <TableRow
                       key={cmd.id}
                       className={cn("cursor-pointer", selected?.id === cmd.id && "bg-accent hover:bg-accent")}
-                      onClick={() => setSelected(cmd)}
+                      onClick={() => selectCommand(cmd)}
                     >
                       <TableCell className="text-xs text-muted-foreground tabular-nums">
-                        {fmtTime(cmd.created_at)}
+                        {formatShortDateTime(cmd.created_at)}
                       </TableCell>
                       <TableCell className="text-xs font-mono text-muted-foreground">#{cmd.exploration_id}</TableCell>
                       <TableCell>
@@ -250,7 +246,7 @@ export default function CommandsPage() {
                       </TableCell>
                       <TableCell className="max-w-0">
                         <code className="block truncate font-mono text-xs">
-                          {truncate(toolInput(cmd.command), CMD_MAX_LEN)}
+                          {truncate(toolInput(cmd.tool, cmd.command), CMD_MAX_LEN)}
                         </code>
                       </TableCell>
                       <TableCell>
@@ -274,20 +270,24 @@ export default function CommandsPage() {
       </div>
 
       {/* Tool call stats: the same set of records as the table (same filters, no pagination) */}
-      <Dialog open={statsOpen} onOpenChange={setStatsOpen}>
+      <Dialog open={stats.open} onOpenChange={(open) => dispatch({ type: "statsOpenChanged", open })}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{t("Tool call stats")}</DialogTitle>
             <DialogDescription>
-              {taskFilter || queryQ ? t("All records under the current filters") : t("All tool execution records")}
-              {stats.length > 0 && (
+              {filters.task || filters.debouncedQuery
+                ? t("All records under the current filters")
+                : t("All tool execution records")}
+              {statsItems.length > 0 && (
                 <span className="tabular-nums">
                   {" · "}
-                  {t("{tools} tools · {calls} calls", { tools: stats.length, calls: statsTotal })}
+                  {t("{tools} tools · {calls} calls", { tools: statsItems.length, calls: statsTotal })}
                   {statsErrors > 0 && (
                     <>
                       {" · "}
-                      <span className="text-red-600 dark:text-red-400">{t("Failed {count}", { count: statsErrors })}</span>
+                      <span className="text-red-600 dark:text-red-400">
+                        {t("Failed {count}", { count: statsErrors })}
+                      </span>
                     </>
                   )}
                 </span>
@@ -295,15 +295,19 @@ export default function CommandsPage() {
             </DialogDescription>
           </DialogHeader>
 
-          {statsLoading && stats.length === 0 ? (
+          {statsLoading && statsItems.length === 0 ? (
             <div className="py-10 text-center">
               <Loader2Icon className="mx-auto h-5 w-5 animate-spin text-muted-foreground" />
             </div>
-          ) : stats.length === 0 ? (
+          ) : statsQuery.isError ? (
+            <div className="py-10">
+              <ReadErrorNotice error={statsQuery.error} onRetry={() => void statsQuery.refetch()} />
+            </div>
+          ) : statsItems.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">{t("No stats data")}</div>
           ) : (
-            <div className="-mr-2 max-h-[55vh] space-y-1 overflow-auto pr-2">
-              {stats.map((s) => (
+            <div className="-me-2 max-h-[55vh] space-y-1 overflow-auto pe-2">
+              {statsItems.map((s) => (
                 <div key={s.tool} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 rounded-md p-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -321,7 +325,7 @@ export default function CommandsPage() {
                       />
                     </div>
                   </div>
-                  <div className="text-right">
+                  <div className="text-end">
                     <div className="text-xs font-semibold tabular-nums">{s.total}</div>
                     <div className="text-[11px] tabular-nums text-muted-foreground">
                       {statsTotal > 0 ? ((s.total / statsTotal) * 100).toFixed(1) : "0.0"}%
@@ -334,13 +338,13 @@ export default function CommandsPage() {
         </DialogContent>
       </Dialog>
 
-      <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
+      <Sheet open={selected !== null} onOpenChange={(open) => !open && selectCommand(null)}>
         <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[46rem]! sm:max-w-[46rem]!">
           {selected && (
             <>
               <SheetHeader className="border-b px-5 py-4">
-                <SheetTitle className="pr-8">{t("Tool execution details")}</SheetTitle>
-                <SheetDescription>{fmtTime(selected.created_at)}</SheetDescription>
+                <SheetTitle className="pe-8">{t("Tool execution details")}</SheetTitle>
+                <SheetDescription>{formatShortDateTime(selected.created_at)}</SheetDescription>
                 <div className="flex flex-wrap items-center gap-2 pt-2">
                   <Badge variant="outline" className="text-xs font-mono">
                     #{selected.exploration_id}
@@ -367,7 +371,7 @@ export default function CommandsPage() {
                   <div className="border-b px-5 py-2 text-xs font-medium text-muted-foreground">{t("Input")}</div>
                   <div className="min-h-0 flex-1 overflow-auto">
                     <pre className="p-5 font-mono text-xs break-all whitespace-pre-wrap">
-                      {toolInput(selected.command)}
+                      {toolInput(selected.tool, selected.command)}
                     </pre>
                   </div>
                 </div>

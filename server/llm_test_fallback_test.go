@@ -30,6 +30,7 @@ func TestLLMTestStoredKeyFallbackIsTrimmed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.allowLoopbackModels = true // the fake endpoint listens on loopback (test-only guard seam)
 
 	var gotKey atomic.Value
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,6 +88,7 @@ func TestLLMTestStoredKeyFallbackIsTrimmed(t *testing.T) {
 // Sanity: the runtime path and the test path must agree byte-for-byte on the
 // key they would send for the same stored profile.
 func TestLLMTestFallbackMatchesRuntimeNormalization(t *testing.T) {
+	t.Parallel()
 	const raw = " k1 \n"
 	runtime := agent.ConfigFrom("anthropic", "m", "https://x.example", raw, "")
 	if runtime.APIKey != "k1" {
@@ -110,6 +112,7 @@ func TestLLMTestStoredProfileUsesProfileEndpoint(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s.allowLoopbackModels = true // the fake endpoint listens on loopback (test-only guard seam)
 
 	var hits atomic.Int32
 	var gotKey atomic.Value

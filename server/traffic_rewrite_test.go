@@ -114,7 +114,7 @@ func listRewriteRules(t *testing.T, request func(bool, string, string, string) *
 // sentToTarget applies the request phase of the proxy's snapshot to a request:
 // what the stored rules would do, read from the snapshot itself.
 func sentToTarget(s *Server) rewrite.Request {
-	u, _ := url.Parse("http://api.example/v1")
+	u, _ := url.Parse("https://api.example/v1")
 	return s.m.traffic.RewriteRules().Apply(rewrite.PhaseRequest, rewrite.Input{Request: rewrite.Request{Method: "GET", URL: u, Header: http.Header{}}}).Request
 }
 
@@ -421,7 +421,7 @@ func TestRewriteRulesLimits(t *testing.T) {
 		return fmt.Sprintf(`{"name":"t-rwapi-limit-%03d","phase":"response","actions":[{"type":"set_header","name":"X-A","value":"v"}]}`, i)
 	}
 	var ids []int64
-	for i := 0; i < db.MaxTrafficRewriteRules; i++ {
+	for i := range db.MaxTrafficRewriteRules {
 		ids = append(ids, decodeRewriteRuleJSON(t, request(true, "POST", rewriteAPI, body(i))).ID)
 	}
 	if resp := request(true, "POST", rewriteAPI, body(100)); resp.Code != 400 || !strings.Contains(resp.Body.String(), "100") {

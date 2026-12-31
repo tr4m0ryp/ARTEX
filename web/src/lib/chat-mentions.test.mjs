@@ -1,6 +1,6 @@
+import { activeMention, mentionSearch, mentionToken, selectedMentions } from "./chat-mentions.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeMention, mentionSearch, mentionToken, selectedMentions } from "./chat-mentions.ts";
 
 test("mention trigger supports kind aliases and cursor placement without hijacking email", () => {
   assert.equal(activeMention("user@example.com", 16), null);
@@ -28,4 +28,17 @@ test("tokens roundtrip labels and removing one reference preserves its neighbors
   assert.equal(selected[0].label, "finding #12 · Title (1) Description");
   const next = value.slice(0, selected[0].start) + value.slice(selected[0].start + selected[0].token.length);
   assert.equal(selectedMentions(next)[0].token, second);
+});
+
+test("mention labels keep whole surrogate pairs at the 100-unit cutoff", () => {
+  const prefix = "a".repeat(98);
+  for (const [label, expected] of [
+    [`${prefix}🌿more`, `${prefix}🌿`],
+    [`${prefix}b🌿more`, `${prefix}b`],
+    [`${prefix}bc🌿more`, `${prefix}bc`],
+  ]) {
+    const token = mentionToken({ kind: "company", id: 42, label });
+    assert.equal(token, `@[company#42 ${expected}]`);
+    assert.equal(selectedMentions(token)[0].label, `company #42 · ${expected}`);
+  }
 });

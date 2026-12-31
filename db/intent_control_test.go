@@ -33,9 +33,7 @@ func TestCompareAndSetIntentStateAllowsSingleWinner(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for range contenders {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			<-start
 			changed, transitionErr := store.CompareAndSetIntentState(intentID, "running", "paused")
 			if transitionErr != nil {
@@ -45,7 +43,7 @@ func TestCompareAndSetIntentStateAllowsSingleWinner(t *testing.T) {
 			if changed {
 				winners.Add(1)
 			}
-		}()
+		})
 	}
 	close(start)
 	wg.Wait()
@@ -280,6 +278,53 @@ func TestCancelIntentPreservesOutputsYieldedByAnotherIntent(t *testing.T) {
 		node, getErr := store.GetNode(nodeID)
 		if getErr != nil || node == nil {
 			t.Fatalf("shared node %d was removed: node=%+v err=%v", nodeID, node, getErr)
+		}
+	}
+}
+
+// A caller stops the intents of an earlier read: one that ended since then keeps
+// its result.
+func TestStopActiveIntentKeepsEndedIntents(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { d.Close() })
+	expID, err := d.CreateExploration("stop active intents", "stop active intents")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanupExec(t, d, `DELETE FROM explorations WHERE id=$1`, expID) })
+	store := d.Exploration(expID)
+
+	for _, tc := range []struct {
+		state   string
+		stopped bool
+	}{
+		{"open", true}, {"running", true}, {"paused", true},
+		{"done", false}, {"blocked", false}, {"exhausted", false}, {"stopped", false},
+	} {
+		id, err := store.AddIntent(map[string]any{"summary": tc.state}, 0, nil, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SetIntentState(id, tc.state); err != nil {
+			t.Fatal(err)
+		}
+		stopped, err := store.StopActiveIntent(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		node, err := store.GetNode(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := tc.state
+		if tc.stopped {
+			want = "stopped"
+		}
+		if stopped != tc.stopped || node.State != want {
+			t.Errorf("%s intent: stopped=%v, state %q, want %v, %q", tc.state, stopped, node.State, tc.stopped, want)
 		}
 	}
 }

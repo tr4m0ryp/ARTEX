@@ -14,6 +14,7 @@ import (
 )
 
 func TestSameLLMEndpoint(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		provA, baseA, provB, baseB string
 		want                       bool
@@ -61,9 +62,10 @@ func postJSON(t *testing.T, h http.HandlerFunc, path string, body map[string]any
 
 // The global key must not follow a base_url typed into the test form.
 func TestLLMTestGlobalKeyOnlyForGlobalEndpoint(t *testing.T) {
+	t.Parallel()
 	saved, savedHits, savedKey := keyRecorder(t)
 	other, otherHits, _ := keyRecorder(t)
-	s := &Server{}
+	s := &Server{allowLoopbackModels: true} // the fake endpoints listen on loopback (test-only guard seam)
 	s.llmCfg = agent.ConfigFrom("anthropic", "m", saved.URL, "global-secret", "")
 
 	resp := postJSON(t, s.testLLM, "/api/llm/test", map[string]any{
@@ -85,6 +87,7 @@ func TestLLMTestGlobalKeyOnlyForGlobalEndpoint(t *testing.T) {
 // value with a control character is a 400 before any request leaves, and a
 // printable value reaches the wire exactly as given.
 func TestLLMTestValidatesUserAgent(t *testing.T) {
+	t.Parallel()
 	var hits atomic.Int32
 	var gotUA atomic.Value
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,7 +97,7 @@ func TestLLMTestValidatesUserAgent(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":"m","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
 	}))
 	t.Cleanup(fake.Close)
-	s := &Server{}
+	s := &Server{allowLoopbackModels: true} // the fake endpoint listens on loopback (test-only guard seam)
 	post := func(ua string) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(map[string]any{
 			"provider": "anthropic", "model": "m", "base_url": fake.URL, "api_key": "k", "streaming": false, "user_agent": ua,

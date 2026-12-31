@@ -16,6 +16,7 @@ import (
 )
 
 func TestLLMProfilePinRoundTrip(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	if _, ok := llmProfilePinFrom(ctx); ok {
 		t.Fatal("empty context must carry no pin")
@@ -40,7 +41,7 @@ func TestRotationConcurrentProvidersAndPrecedence(t *testing.T) {
 	started := make(chan int, 3)
 	release := []chan struct{}{make(chan struct{}), make(chan struct{})}
 	ids := []int64{}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		i := i
 		endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			started <- i
@@ -79,7 +80,7 @@ func TestRotationConcurrentProvidersAndPrecedence(t *testing.T) {
 		_, _ = m.pg.Exec(`DELETE FROM llm_usage WHERE task_id = $1`, task.ID)
 		_, _ = m.DeleteTask(task.ID, DeleteTaskOptions{})
 	}()
-	s := &Server{m: m, provByProfile: map[int64]*provEntry{}}
+	s := &Server{m: m, provByProfile: map[int64]*provEntry{}, allowLoopbackModels: true} // the endpoints listen on loopback (test-only guard seam)
 	runtime := &taskLLMRuntime{s: s, taskID: task.ID, agentKey: "worker"}
 	done := make(chan error, 3)
 	dispatch := func(want int) {
@@ -111,7 +112,7 @@ func TestRotationConcurrentProvidersAndPrecedence(t *testing.T) {
 	}
 	dispatch(0)
 	close(release[0])
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case err := <-done:
 			if err != nil {
@@ -159,21 +160,20 @@ func TestRotationConcurrentProvidersAndPrecedence(t *testing.T) {
 }
 
 func TestRotationConcurrentDispatchAndUpdates(t *testing.T) {
+	t.Parallel()
 	task := &Task{LLMProfileIDs: []int64{1, 2}, LLMRotate: true}
 	const workers = 100
 	counts := make(chan int64, workers)
 	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			id, ok := task.nextRotatedProfile()
 			if !ok {
 				t.Error("missing assignment")
 				return
 			}
 			counts <- id
-		}()
+		})
 	}
 	wg.Wait()
 	close(counts)
@@ -185,14 +185,12 @@ func TestRotationConcurrentDispatchAndUpdates(t *testing.T) {
 		t.Fatalf("unbalanced assignments: %v", got)
 	}
 	// Replace the chain while dispatching, exercising the shared list lock.
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < workers; i++ {
+	wg.Go(func() {
+		for i := range workers {
 			task.setLLMState(nil, nil, []int64{3, 4}, int64(i+1), "ready", "", i%2 == 0)
 		}
-	}()
-	for i := 0; i < workers; i++ {
+	})
+	for range workers {
 		task.nextRotatedProfile()
 		task.llmStateSnapshot()
 	}
@@ -200,6 +198,7 @@ func TestRotationConcurrentDispatchAndUpdates(t *testing.T) {
 }
 
 func TestNextRotatedProfileRoundRobin(t *testing.T) {
+	t.Parallel()
 	tk := &Task{LLMProfileIDs: []int64{3, 1, 2}, LLMRotate: true}
 	want := []int64{3, 1, 2, 3, 1}
 	for i, w := range want {
@@ -256,6 +255,7 @@ func (p *pinCaptureProvider) Complete(ctx context.Context, _ llm.CompletionReque
 // planner does) must not drop the per-intent LLM profile pin on subsequent
 // worker intents, and a paused/deleting rollback must not advance rotation.
 func TestIntentWorkContextRotatesWithCachedExecCtx(t *testing.T) {
+	t.Parallel()
 	const (
 		taskID   = "77"
 		profileA = int64(101)
@@ -323,7 +323,7 @@ func TestRunIntentRotatesPinnedProfileWithCachedExecCtx(t *testing.T) {
 	defer m.Close()
 
 	ids := make([]int64, 0, 2)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		id, err := m.pg.SaveProfile(&db.LLMProfile{
 			Name:    fmt.Sprintf("runintent-rotate-%d-%d", time.Now().UnixNano(), i),
 			Format:  "openai",
@@ -359,14 +359,14 @@ func TestRunIntentRotatesPinnedProfileWithCachedExecCtx(t *testing.T) {
 	if _, err := task.Store.AddIntent(map[string]any{"summary": "rolled back while paused"}, 1, nil, "planner"); err != nil {
 		t.Fatal(err)
 	}
-	pausedIntent, pausedToken := e.claimNext(task, "work#0")
+	pausedIntent, pausedToken, pausedAt := e.claimNext(task, "work#0")
 	if pausedIntent == nil {
 		t.Fatal("failed to claim intent for paused rollback check")
 	}
 	e.Pause(task.ID, agent.AbortPausedByUser)
 	probe := &pinCaptureProvider{}
 	worker := agent.NewWorker(probe, "test-model", m.dir, nil, 0, 2)
-	e.runIntent(context.Background(), task, "work#0", worker, pausedIntent, pausedToken, "", "")
+	e.runIntent(context.Background(), task, "work#0", worker, pausedIntent, pausedToken, pausedAt, "", "")
 	if len(probe.seen) != 0 {
 		t.Fatalf("paused runIntent called provider %d times, want 0", len(probe.seen))
 	}
@@ -380,13 +380,13 @@ func TestRunIntentRotatesPinnedProfileWithCachedExecCtx(t *testing.T) {
 	}
 	for i, wantID := range ids {
 		name := fmt.Sprintf("work#%d", i+1)
-		intent, token := e.claimNext(task, name)
+		intent, token, claimedAt := e.claimNext(task, name)
 		if intent == nil {
 			t.Fatalf("intent %d not claimed", i+1)
 		}
 		p := &pinCaptureProvider{}
 		w := agent.NewWorker(p, "test-model", m.dir, nil, 0, 2)
-		e.runIntent(context.Background(), task, name, w, intent, token, "", "")
+		e.runIntent(context.Background(), task, name, w, intent, token, claimedAt, "", "")
 		if len(p.seen) == 0 {
 			t.Fatalf("intent %d: provider was not called", i+1)
 		}

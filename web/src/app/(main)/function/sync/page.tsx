@@ -2,9 +2,12 @@
 
 import * as React from "react";
 
+import { type UseMutationResult, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircleIcon, CheckCircle2Icon, DownloadIcon, PlugZapIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { ChangedElsewhereNotice } from "@/components/changed-elsewhere-notice";
+import { ReadErrorNotice } from "@/components/read-error-notice";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,9 +16,15 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api } from "@/lib/api";
-import type { SSProject, SSTask } from "@/lib/types";
+import { useSyncedText } from "@/hooks/use-synced-text";
 import { t } from "@/i18n";
+import { api } from "@/lib/api";
+import { refreshQueries } from "@/lib/query/client";
+import { queryKeys } from "@/lib/query/keys";
+import { useReadState } from "@/lib/query/use-fresh-read";
+import type { SSProject, SSTask } from "@/lib/types";
+
+import { type Dimension, initialSyncWorkbenchState, syncWorkbenchReducer } from "./_state/sync-workbench.reducer";
 
 type SSStatus = {
   exists: boolean;
@@ -25,8 +34,6 @@ type SSStatus = {
   url?: string;
   tools: string[];
 };
-
-type Dimension = "project" | "task";
 
 const ASSET_TYPES: { key: string; label: string }[] = [
   { key: "subdomain", label: t("Subdomain") },
@@ -53,30 +60,71 @@ export default function AssetSyncPage() {
   );
 }
 
+type SyncRequest = Parameters<typeof api.ssSync>[0] & { source: string };
+type SyncMutation = UseMutationResult<Awaited<ReturnType<typeof api.ssSync>>, Error, SyncRequest>;
+
+let sourceSerial = 0;
+const nextSourceToken = () => `s${++sourceSerial}`;
+
+function useSourceToken(config: string | null) {
+  const [state, setState] = React.useState(() => ({ config, token: nextSourceToken() }));
+  if (config !== null && config !== state.config) setState({ config, token: nextSourceToken() });
+  const renew = React.useCallback(() => setState((current) => ({ ...current, token: nextSourceToken() })), []);
+  return [state.token, renew] as const;
+}
+
 function ScopeSentryPanel() {
-  const [status, setStatus] = React.useState<SSStatus | null>(null);
-  const [loadingStatus, setLoadingStatus] = React.useState(true);
+  const queryClient = useQueryClient();
+  const statusQuery = useQuery({
+    queryKey: queryKeys.ssStatus(),
+    queryFn: () => api.ssStatus(),
+  });
+  const status: SSStatus | null = statusQuery.data ?? null;
+  const statusRead = useReadState(queryKeys.ssStatus());
+  const statusFresh = statusRead.fresh;
+  const loadingStatus = statusQuery.isFetching;
 
-  const loadStatus = React.useCallback(() => {
-    setLoadingStatus(true);
-    api
-      .ssStatus()
-      .then(setStatus)
-      .catch((e) => toast.error(t("Failed to read data source status: {error}", { error: e.message })))
-      .finally(() => setLoadingStatus(false));
-  }, []);
+  const [source, renewSource] = useSourceToken(
+    status ? JSON.stringify([status.url ?? "", status.exists, status.configured, status.enabled]) : null,
+  );
+  const [settling, setSettling] = React.useState<"reading" | "unread" | null>(null);
+  if (settling === "unread" && statusFresh && !loadingStatus) {
+    renewSource();
+    setSettling(null);
+  }
+  const ready = !settling && statusRead.seen && !!status && status.exists && status.configured && status.enabled;
 
-  React.useEffect(() => {
-    loadStatus();
-  }, [loadStatus]);
-
-  const ready = !!status && status.exists && status.configured && status.enabled;
+  const sync = useMutation({
+    mutationFn: ({ source: _, ...request }: SyncRequest) => api.ssSync(request),
+    onSuccess: (r, variables) => {
+      const total = Object.values(r.synced ?? {}).reduce((a, b) => a + b, 0);
+      toast.success(
+        variables.source === source
+          ? t("Sync finished; {count} assets ingested in total", { count: total })
+          : t("Sync finished for the previous data source; {count} assets ingested in total", { count: total }),
+      );
+    },
+    onError: (e) => toast.error(t("Sync failed: {error}", { error: e.message })),
+  });
 
   return (
     <div className="space-y-4">
-      <DataSourceCard status={status} loading={loadingStatus} onChanged={loadStatus} />
+      <DataSourceCard
+        ready={statusFresh && !loadingStatus}
+        status={status}
+        loading={loadingStatus}
+        error={statusQuery.isError && !status ? statusQuery.error : null}
+        readFailed={statusQuery.isError}
+        onRefresh={() => void refreshQueries(queryClient, { queryKey: queryKeys.ssStatus(), exact: true })}
+        onChanged={() => {
+          setSettling("reading");
+          void refreshQueries(queryClient, { queryKey: queryKeys.ssStatus(), exact: true }).finally(() =>
+            setSettling("unread"),
+          );
+        }}
+      />
       {ready ? (
-        <SyncWorkbench />
+        <SyncWorkbench key={source} source={source} confirmed={statusFresh && !loadingStatus} sync={sync} />
       ) : (
         <Card>
           <CardContent className="py-8 text-center text-muted-foreground text-sm">
@@ -91,48 +139,70 @@ function ScopeSentryPanel() {
 // ── Data source status card ─────────────────────────────────────────────────────────────
 
 function DataSourceCard({
+  ready,
   status,
   loading,
+  error,
+  readFailed,
   onChanged,
+  onRefresh,
 }: {
+  ready: boolean;
   status: SSStatus | null;
   loading: boolean;
+  error: Error | null;
+  readFailed: boolean;
   onChanged: () => void;
+  onRefresh: () => void;
 }) {
-  const [url, setUrl] = React.useState("");
-  const [apiKey, setApiKey] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
+  const savedUrl = status?.url ?? "";
+  const [keyInput, setKeyInput] = React.useState({ value: "", savedUrl });
+  const apiKey = keyInput.value;
+  const setApiKey = (value: string) => setKeyInput({ value, savedUrl });
+  const {
+    text: url,
+    setText: setUrl,
+    conflict,
+    reset: resetUrl,
+    overwrote,
+  } = useSyncedText(savedUrl, { locked: apiKey !== "" });
+  const urlConflict = conflict && savedUrl !== "";
+  const keyMissing = urlConflict && (!apiKey.trim() || keyInput.savedUrl !== savedUrl);
 
-  React.useEffect(() => {
-    if (status?.url) setUrl(status.url);
-  }, [status?.url]);
-
-  const create = async () => {
-    setBusy(true);
-    try {
-      await api.ssDatasource({});
+  const createMutation = useMutation({
+    mutationFn: () => api.ssDatasource({}),
+    onSuccess: () => {
       toast.success(t("ScopeSentry data source created; fill in the URL and key"));
       onChanged();
-    } catch (e) {
-      toast.error(t("Create failed: {error}", { error: (e as Error).message }));
-    } finally {
-      setBusy(false);
-    }
-  };
+    },
+    onError: (e) => toast.error(t("Create failed: {error}", { error: e.message })),
+  });
 
-  const save = async () => {
-    if (!url.trim()) return toast.error(t("Please enter the MCP URL"));
-    setBusy(true);
-    try {
-      const r = await api.ssDatasource({ url: url.trim(), api_key: apiKey.trim() });
+  const saveMutation = useMutation({
+    mutationFn: (_base: string) => api.ssDatasource({ url: url.trim(), api_key: apiKey.trim() }),
+    onSuccess: (r, base) => {
+      overwrote(base);
       toast.success(r.enabled ? t("Data source saved and enabled") : t("Saved (enable conditions not yet met)"));
       setApiKey("");
       onChanged();
-    } catch (e) {
-      toast.error(t("Save failed: {error}", { error: (e as Error).message }));
-    } finally {
-      setBusy(false);
-    }
+    },
+    onError: (e) => toast.error(t("Save failed: {error}", { error: e.message })),
+    onSettled: () => {
+      saveMutation.reset();
+    },
+    gcTime: 0,
+  });
+
+  const busy = createMutation.isPending || saveMutation.isPending;
+  const create = () => {
+    if (!ready) return;
+    createMutation.mutate();
+  };
+  const save = () => {
+    if (!ready || keyMissing) return;
+    if (!url.trim()) return toast.error(t("Please enter the MCP URL"));
+    if (url !== url.trim()) setUrl(url.trim());
+    saveMutation.mutate(savedUrl);
   };
 
   return (
@@ -140,19 +210,25 @@ function DataSourceCard({
       <CardHeader className="flex flex-row items-center justify-between">
         <CardTitle className="flex items-center gap-2 text-base">
           <PlugZapIcon className="size-4" /> {t("Data source status")}
-          <StatusBadge status={status} loading={loading} />
+          <StatusBadge status={status} loading={loading} failed={readFailed} />
         </CardTitle>
-        <Button variant="ghost" size="sm" onClick={onChanged} disabled={loading}>
+        <Button variant="ghost" size="sm" onClick={onRefresh} disabled={loading}>
           <RefreshCwIcon className={loading ? "size-4 animate-spin" : "size-4"} /> {t("Refresh")}
         </Button>
       </CardHeader>
       <CardContent className="space-y-3">
-        {!status?.exists ? (
+        {!status ? (
+          error ? (
+            <ReadErrorNotice error={error} onRetry={onRefresh} />
+          ) : (
+            <p className="text-muted-foreground text-sm">{t("Loading…")}</p>
+          )
+        ) : !status.exists ? (
           <div className="flex items-center justify-between gap-4">
             <p className="text-muted-foreground text-sm">
               {t("No ScopeSentry data source yet. Creating one adds a placeholder MCP (empty URL/key, disabled).")}
             </p>
-            <Button onClick={create} disabled={busy}>
+            <Button onClick={create} disabled={busy || !ready}>
               {t("Create data source")}
             </Button>
           </div>
@@ -171,7 +247,12 @@ function DataSourceCard({
             <div className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1.5">
                 <Label>MCP URL</Label>
-                <Input placeholder="http://<host>:8082/mcp" value={url} onChange={(e) => setUrl(e.target.value)} />
+                <Input
+                  placeholder="http://<host>:8082/mcp"
+                  value={url}
+                  disabled={busy}
+                  onChange={(e) => setUrl(e.target.value)}
+                />
               </div>
               <div className="space-y-1.5">
                 <Label>{t("API Key (X-API-Key; leave empty to keep the current value)")}</Label>
@@ -179,13 +260,30 @@ function DataSourceCard({
                   type="password"
                   placeholder="ssk_..."
                   value={apiKey}
+                  disabled={busy}
                   onChange={(e) => setApiKey(e.target.value)}
                 />
               </div>
             </div>
+            {urlConflict && (
+              <ChangedElsewhereNotice
+                message={t(
+                  "The saved MCP URL was changed elsewhere to {url}. To overwrite it, enter the API key again.",
+                  {
+                    url: savedUrl,
+                  },
+                )}
+                action={t("Use the saved URL")}
+                onAction={() => {
+                  resetUrl();
+                  setApiKey("");
+                }}
+                disabled={busy}
+              />
+            )}
             <div className="flex items-center gap-2">
-              <Button onClick={save} disabled={busy}>
-                {t("Save & enable")}
+              <Button onClick={save} disabled={busy || !ready || keyMissing}>
+                {urlConflict ? t("Overwrite save") : t("Save & enable")}
               </Button>
               {status.enabled && status.tools.length > 0 && (
                 <span className="text-muted-foreground text-xs">
@@ -200,7 +298,8 @@ function DataSourceCard({
   );
 }
 
-function StatusBadge({ status, loading }: { status: SSStatus | null; loading: boolean }) {
+function StatusBadge({ status, loading, failed }: { status: SSStatus | null; loading: boolean; failed: boolean }) {
+  if (failed && !loading) return <Badge variant="destructive">{t("Failed")}</Badge>;
   if (loading || !status) return <Badge variant="secondary">{t("Checking…")}</Badge>;
   if (!status.exists) return <Badge variant="destructive">{t("Not created")}</Badge>;
   if (!status.configured) return <Badge variant="outline">{t("Not configured")}</Badge>;
@@ -208,91 +307,75 @@ function StatusBadge({ status, loading }: { status: SSStatus | null; loading: bo
   if (status.reachable)
     return (
       <Badge className="bg-emerald-600 hover:bg-emerald-600">
-        <CheckCircle2Icon className="mr-1 size-3" /> {t("Connected")}
+        <CheckCircle2Icon className="me-1 size-3" /> {t("Connected")}
       </Badge>
     );
   return (
     <Badge variant="destructive">
-      <AlertCircleIcon className="mr-1 size-3" /> {t("Unreachable")}
+      <AlertCircleIcon className="me-1 size-3" /> {t("Unreachable")}
     </Badge>
   );
 }
 
 // ── Sync workbench (project / task dimension) ────────────────────────────────────────────────
 
-function SyncWorkbench() {
-  const [dimension, setDimension] = React.useState<Dimension>("project");
-  const [assetTypes, setAssetTypes] = React.useState<Record<string, boolean>>({
-    subdomain: true,
-    service: true,
-    app: true,
+function SyncWorkbench({ source, confirmed, sync }: { source: string; confirmed: boolean; sync: SyncMutation }) {
+  const [state, dispatch] = React.useReducer(syncWorkbenchReducer, initialSyncWorkbenchState);
+  const { dimension, search } = state.browse;
+  const { page, size } = state.pagination;
+  const { assetTypes, createCompany } = state.options;
+  const selected = state.selection;
+
+  const projectsQuery = useQuery({
+    queryKey: queryKeys.ssProjects(page, size, search, source),
+    queryFn: () => api.ssProjects(page, size, search),
+    select: (r) => r.projects,
+    enabled: dimension === "project",
+    gcTime: 0,
   });
-  const [createCompany, setCreateCompany] = React.useState(true);
-
-  const [projects, setProjects] = React.useState<SSProject[]>([]);
-  const [tasks, setTasks] = React.useState<SSTask[]>([]);
-  const [loading, setLoading] = React.useState(false);
-  const [search, setSearch] = React.useState("");
-  const [page, setPage] = React.useState(1);
-  const [selected, setSelected] = React.useState<Set<string>>(new Set());
-
-  const [syncing, setSyncing] = React.useState(false);
-  const [result, setResult] = React.useState<Awaited<ReturnType<typeof api.ssSync>> | null>(null);
-
-  const load = React.useCallback(() => {
-    setLoading(true);
-    setSelected(new Set());
-    const fn =
-      dimension === "project"
-        ? api.ssProjects(page, 50, search).then((r) => setProjects(r.projects))
-        : api.ssTasks(page, 50, search).then(setTasks);
-    fn.catch((e) => toast.error(t("Failed to load the list: {error}", { error: e.message }))).finally(() =>
-      setLoading(false),
-    );
-  }, [dimension, page, search]);
-
-  React.useEffect(() => {
-    load();
-  }, [load]);
+  const tasksQuery = useQuery({
+    queryKey: queryKeys.ssTasks(page, size, search, source),
+    queryFn: () => api.ssTasks(page, size, search),
+    enabled: dimension === "task",
+    gcTime: 0,
+  });
+  const projects = projectsQuery.data ?? [];
+  const tasks = tasksQuery.data ?? [];
+  const listQuery = dimension === "project" ? projectsQuery : tasksQuery;
+  const listReady = listQuery.isSuccess && !listQuery.isPlaceholderData && !listQuery.isFetching;
+  const loading = listQuery.isFetching;
+  const load = () => {
+    dispatch({ type: "selection/cleared" });
+    void listQuery.refetch();
+  };
 
   const rows = dimension === "project" ? projects : tasks;
   const idOf = (row: SSProject | SSTask) => (dimension === "project" ? (row as SSProject).id : (row as SSTask).name);
-
-  const toggle = (id: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-  const toggleAll = () => {
-    setSelected((prev) => (prev.size === rows.length ? new Set() : new Set(rows.map(idOf))));
-  };
+  const listData = listQuery.data;
+  React.useEffect(() => {
+    if (!listData) return;
+    const keep =
+      dimension === "project" ? (listData as SSProject[]).map((p) => p.id) : (listData as SSTask[]).map((t) => t.name);
+    dispatch({ type: "selection/pruned", keep });
+  }, [dimension, listData]);
 
   const chosenTypes = ASSET_TYPES.filter((t) => assetTypes[t.key]).map((t) => t.key);
 
-  const runSync = async () => {
+  const syncing = sync.isPending;
+  const result = sync.data && sync.variables?.source === source ? sync.data : null;
+
+  const runSync = () => {
+    if (!confirmed || !listReady) return;
     if (selected.size === 0)
       return toast.error(dimension === "project" ? t("Select at least one project") : t("Select at least one task"));
     if (chosenTypes.length === 0) return toast.error(t("Select at least one asset type"));
-    setSyncing(true);
-    setResult(null);
-    try {
-      const r = await api.ssSync({
-        dimension,
-        targets: [...selected],
-        asset_types: chosenTypes,
-        create_company: dimension === "project" ? createCompany : false,
-      });
-      setResult(r);
-      const total = Object.values(r.synced ?? {}).reduce((a, b) => a + b, 0);
-      toast.success(t("Sync finished; {count} assets ingested in total", { count: total }));
-    } catch (e) {
-      toast.error(t("Sync failed: {error}", { error: (e as Error).message }));
-    } finally {
-      setSyncing(false);
-    }
+    sync.mutate({
+      source,
+      dimension,
+      targets: [...selected],
+      asset_types: chosenTypes,
+      create_company: dimension === "project" ? createCompany : false,
+    });
   };
 
   const renderRows = () => {
@@ -301,6 +384,15 @@ function SyncWorkbench() {
         <TableRow>
           <TableCell colSpan={4} className="py-8 text-center text-muted-foreground text-sm">
             {t("Loading…")}
+          </TableCell>
+        </TableRow>
+      );
+    }
+    if (listQuery.isError) {
+      return (
+        <TableRow>
+          <TableCell colSpan={4} className="py-8">
+            <ReadErrorNotice error={listQuery.error} onRetry={load} />
           </TableCell>
         </TableRow>
       );
@@ -316,20 +408,36 @@ function SyncWorkbench() {
     }
     if (dimension === "project") {
       return projects.map((p) => (
-        <TableRow key={p.id} className="cursor-pointer" onClick={() => toggle(p.id)}>
+        <TableRow
+          key={p.id}
+          className="cursor-pointer"
+          onClick={() => dispatch({ type: "selection/toggled", id: p.id })}
+        >
           <TableCell onClick={(e) => e.stopPropagation()}>
-            <Checkbox checked={selected.has(p.id)} onCheckedChange={() => toggle(p.id)} />
+            <Checkbox
+              checked={selected.has(p.id)}
+              aria-label={p.name}
+              onCheckedChange={() => dispatch({ type: "selection/toggled", id: p.id })}
+            />
           </TableCell>
           <TableCell className="font-medium">{p.name}</TableCell>
           <TableCell>{p.tag ? <Badge variant="secondary">{p.tag}</Badge> : "—"}</TableCell>
-          <TableCell className="text-right">{p.AssetCount ?? 0}</TableCell>
+          <TableCell className="text-end">{p.AssetCount ?? 0}</TableCell>
         </TableRow>
       ));
     }
     return tasks.map((t) => (
-      <TableRow key={t.id} className="cursor-pointer" onClick={() => toggle(t.name)}>
+      <TableRow
+        key={t.id}
+        className="cursor-pointer"
+        onClick={() => dispatch({ type: "selection/toggled", id: t.name })}
+      >
         <TableCell onClick={(e) => e.stopPropagation()}>
-          <Checkbox checked={selected.has(t.name)} onCheckedChange={() => toggle(t.name)} />
+          <Checkbox
+            checked={selected.has(t.name)}
+            aria-label={t.name}
+            onCheckedChange={() => dispatch({ type: "selection/toggled", id: t.name })}
+          />
         </TableCell>
         <TableCell className="font-medium">{t.name}</TableCell>
         <TableCell>
@@ -352,8 +460,7 @@ function SyncWorkbench() {
         <Tabs
           value={dimension}
           onValueChange={(v) => {
-            setDimension(v as Dimension);
-            setPage(1);
+            dispatch({ type: "dimensionChanged", dimension: v as Dimension });
           }}
         >
           <TabsList>
@@ -369,15 +476,21 @@ function SyncWorkbench() {
             <label key={t.key} htmlFor={`at-${t.key}`} className="flex items-center gap-1.5 text-sm">
               <Checkbox
                 id={`at-${t.key}`}
+                aria-label={t.label}
                 checked={!!assetTypes[t.key]}
-                onCheckedChange={(c) => setAssetTypes((prev) => ({ ...prev, [t.key]: !!c }))}
+                onCheckedChange={(c) => dispatch({ type: "assetTypeToggled", key: t.key, checked: !!c })}
               />
               {t.label}
             </label>
           ))}
           {dimension === "project" && (
             <label htmlFor="create-company" className="flex items-center gap-1.5 text-sm">
-              <Checkbox id="create-company" checked={createCompany} onCheckedChange={(c) => setCreateCompany(!!c)} />
+              <Checkbox
+                id="create-company"
+                aria-label={t("Create a company per project and write its asset scope")}
+                checked={createCompany}
+                onCheckedChange={(c) => dispatch({ type: "createCompanyChanged", checked: !!c })}
+              />
               {t("Create a company per project and write its asset scope")}
             </label>
           )}
@@ -386,26 +499,34 @@ function SyncWorkbench() {
         {/* Search + actions */}
         <div className="flex items-center gap-2">
           <div className="relative max-w-xs flex-1">
-            <SearchIcon className="absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" />
+            <SearchIcon className="absolute top-1/2 start-2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
-              className="pl-8"
+              className="ps-8"
+              aria-label={dimension === "project" ? t("Search project names") : t("Search task names")}
               placeholder={dimension === "project" ? t("Search project names") : t("Search task names")}
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => dispatch({ type: "searchChanged", search: e.target.value })}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
-                  setPage(1);
-                  load();
+                  dispatch({ type: "searchSubmitted" });
+                  void listQuery.refetch();
                 }
               }}
             />
           </div>
-          <Button variant="outline" size="sm" onClick={load} disabled={loading}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={load}
+            disabled={loading}
+            aria-label={t("Refresh")}
+            title={t("Refresh")}
+          >
             <RefreshCwIcon className={loading ? "size-4 animate-spin" : "size-4"} />
           </Button>
           <div className="flex-1" />
           <span className="text-muted-foreground text-xs">{t("{count} selected", { count: selected.size })}</span>
-          <Button onClick={runSync} disabled={syncing || selected.size === 0}>
+          <Button onClick={runSync} disabled={syncing || selected.size === 0 || !listReady || !confirmed}>
             <DownloadIcon className={syncing ? "size-4 animate-pulse" : "size-4"} /> {t("Sync selected")}
           </Button>
         </div>
@@ -416,13 +537,24 @@ function SyncWorkbench() {
             <TableHeader>
               <TableRow>
                 <TableHead className="w-10">
-                  <Checkbox checked={rows.length > 0 && selected.size === rows.length} onCheckedChange={toggleAll} />
+                  <Checkbox
+                    checked={(() => {
+                      const selectedOnPage = rows.filter((r) => selected.has(idOf(r))).length;
+                      return rows.length > 0 && selectedOnPage === rows.length
+                        ? true
+                        : selectedOnPage > 0
+                          ? "indeterminate"
+                          : false;
+                    })()}
+                    aria-label={t("Select all")}
+                    onCheckedChange={() => dispatch({ type: "allRowsToggled", ids: rows.map(idOf) })}
+                  />
                 </TableHead>
                 <TableHead>{dimension === "project" ? t("Project name") : t("Task name")}</TableHead>
                 {dimension === "project" ? (
                   <>
                     <TableHead>{t("Tag")}</TableHead>
-                    <TableHead className="text-right">{t("Assets")}</TableHead>
+                    <TableHead className="text-end">{t("Assets")}</TableHead>
                   </>
                 ) : (
                   <>
@@ -438,15 +570,20 @@ function SyncWorkbench() {
 
         {/* Pagination */}
         <div className="flex items-center justify-end gap-2">
-          <Button variant="outline" size="sm" disabled={page <= 1 || loading} onClick={() => setPage((p) => p - 1)}>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={page <= 1 || loading}
+            onClick={() => dispatch({ type: "pageStepped", delta: -1 })}
+          >
             {t("Previous")}
           </Button>
           <span className="text-muted-foreground text-xs">{t("Page {page}", { page })}</span>
           <Button
             variant="outline"
             size="sm"
-            disabled={rows.length < 50 || loading}
-            onClick={() => setPage((p) => p + 1)}
+            disabled={rows.length < size || loading}
+            onClick={() => dispatch({ type: "pageStepped", delta: 1 })}
           >
             {t("Next")}
           </Button>

@@ -68,6 +68,27 @@ func TestTaskPinOrderingAndRename(t *testing.T) {
 	}
 }
 
+func TestTargetGateChangeRollsBackOnActivityError(t *testing.T) {
+	t.Parallel()
+	d := openScratchMigratedDB(t, "gate_activity")
+	task, err := d.CreateTaskWithOptions("gate audit", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`ALTER TABLE activity ADD CHECK (kind <> 'target_gate_changed')`); err != nil {
+		t.Fatal(err)
+	}
+
+	on := true
+	if _, err := d.UpdateTask(task.ID, TaskPatch{TargetGate: &on}); err == nil {
+		t.Fatal("gate update succeeded despite rejected activity")
+	}
+	stored, err := d.GetTask(task.ID)
+	if err != nil || stored == nil || stored.TargetGate {
+		t.Fatalf("stored task = %+v, %v; want gate still off", stored, err)
+	}
+}
+
 func TestDeleteConversationsReturnsExistingIDs(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

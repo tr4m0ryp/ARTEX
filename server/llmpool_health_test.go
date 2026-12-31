@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -12,8 +11,8 @@ import (
 )
 
 func TestHealthSyncLoopWritesLatest(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	var mu sync.Mutex
 	saved := map[int64]db.LLMHealth{}
@@ -73,13 +72,13 @@ func TestHealthSyncLoopWritesLatest(t *testing.T) {
 }
 
 func TestHealthSyncRetriesFailedSave(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	var mu sync.Mutex
 	calls := 0
 	done := make(chan struct{})
-	h := newHealthSync(ctx,
+	h := newHealthSyncRetry(ctx,
 		func(row db.LLMHealth) error {
 			mu.Lock()
 			calls++
@@ -94,8 +93,8 @@ func TestHealthSyncRetriesFailedSave(t *testing.T) {
 			return nil
 		},
 		func(int64) error { return nil },
+		20*time.Millisecond,
 	)
-	h.retryAfter = 20 * time.Millisecond
 	h.enqueue(3, healthOp{st: llmpool.State{Fails: 2, LastError: "blip"}})
 	select {
 	case <-done:
@@ -110,8 +109,8 @@ func TestHealthSyncRetriesFailedSave(t *testing.T) {
 }
 
 func TestHealthSyncEnqueueDoesNotWaitOnSave(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Parallel()
+	ctx := t.Context()
 
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -155,17 +154,22 @@ func TestHealthSyncEnqueueDoesNotWaitOnSave(t *testing.T) {
 }
 
 func TestHealthSyncDropsStaleWrite(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
+	t.Parallel()
+	// Build the syncer without newHealthSync: the production constructor starts
+	// loop, which may take the seeded pending op while the test is calling apply,
+	// making the assertion racy. This test covers superseded/apply only.
 	writes := 0
-	h := newHealthSync(ctx,
-		func(db.LLMHealth) error {
+	h := &healthSync{
+		save: func(db.LLMHealth) error {
 			writes++
 			return nil
 		},
-		func(int64) error { return nil },
-	)
+		clear:   func(int64) error { return nil },
+		pending: map[int64]healthOp{},
+		applied: map[int64]uint64{},
+		wake:    make(chan struct{}, 1),
+		done:    make(chan struct{}),
+	}
 	h.mu.Lock()
 	h.seq = 4
 	h.applied[5] = 2
@@ -179,5 +183,39 @@ func TestHealthSyncDropsStaleWrite(t *testing.T) {
 	}
 	if writes != 0 {
 		t.Fatalf("stale writes=%d", writes)
+	}
+}
+
+func TestPoolMemberStatusIncludesRateLimitFails(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	p := &db.LLMProfile{ID: 7, Name: "primary", Model: "m", Format: "openai", Priority: 10, IsDefault: true}
+
+	clean := poolMemberStatus(p, llmpool.State{}, now)
+	if clean.State != "ok" || clean.Fails != 0 {
+		t.Fatalf("clean status = %+v, want ok with 0 fails", clean)
+	}
+
+	rlOnly := poolMemberStatus(p, llmpool.State{
+		RateLimitFails: 4,
+		LastError:      "openai: status 429: Too many concurrent requests",
+		LastAt:         now,
+	}, now)
+	if rlOnly.State != "degraded" || rlOnly.Fails != 4 {
+		t.Fatalf("rate-limit-only status = %+v, want degraded with 4 fails", rlOnly)
+	}
+
+	mixed := poolMemberStatus(p, llmpool.State{Fails: 2, RateLimitFails: 3}, now)
+	if mixed.State != "degraded" || mixed.Fails != 5 {
+		t.Fatalf("mixed status = %+v, want degraded with 5 fails", mixed)
+	}
+
+	tripped := poolMemberStatus(p, llmpool.State{
+		Trips:     1,
+		OpenUntil: now.Add(15 * time.Second),
+		LastError: "openai: status 429: Too many concurrent requests",
+	}, now)
+	if tripped.State != "tripped" || tripped.Trips != 1 || tripped.CooldownSecs <= 0 {
+		t.Fatalf("tripped status = %+v, want tripped with positive cooldown", tripped)
 	}
 }

@@ -49,7 +49,7 @@ func TestSideHistoryIdempotencyPagingAndRecovery(t *testing.T) {
 	if _, _, err = d.StartSideRequest(ctx, s, "request-1", "question-1"); !errors.Is(err, ErrSideBusy) {
 		t.Fatalf("busy %v", err)
 	}
-	for i := 0; i < 24; i++ {
+	for i := range 24 {
 		e := first
 		if i > 0 {
 			e, _, err = d.StartSideRequest(ctx, s, fmt.Sprintf("request-%d", i), fmt.Sprintf("question-%d", i))
@@ -106,7 +106,7 @@ func TestSideMemoryPagingClearAndRestart(t *testing.T) {
 	d, s := sideFixture(t)
 	ctx := t.Context()
 	var ordinal int64
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		e, _, err := d.StartSideRequest(ctx, s, fmt.Sprint(i), "history")
 		if err != nil {
 			t.Fatal(err)
@@ -186,7 +186,7 @@ func TestSideMemoryPagingClearAndRestart(t *testing.T) {
 
 func TestSideMemoryClearRace(t *testing.T) {
 	d, s := sideFixture(t)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		e, _, err := d.StartSideRequest(t.Context(), s, "race", "question")
 		if err != nil {
 			t.Fatal(err)
@@ -215,6 +215,15 @@ func TestSideMemoryClearRace(t *testing.T) {
 }
 
 func TestSideArchiveRowsWithoutNewFields(t *testing.T) {
+	testSideArchiveRows(t, nil)
+}
+
+func TestSideArchiveRenewsExpiredTimestamps(t *testing.T) {
+	testSideArchiveRows(t, json.RawMessage(`"2000-01-01T00:00:00Z"`))
+}
+
+func testSideArchiveRows(t *testing.T, updatedAt json.RawMessage) {
+	t.Helper()
 	d, s := sideFixture(t)
 	e, _, err := d.StartSideRequest(t.Context(), s, "legacy", "legacy question")
 	if err != nil {
@@ -236,8 +245,13 @@ func TestSideArchiveRowsWithoutNewFields(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, item := range items {
-			delete(item, "memory")
-			delete(item, "context_info")
+			if updatedAt == nil {
+				delete(item, "memory")
+				delete(item, "updated_at")
+				delete(item, "context_info")
+			} else {
+				item["updated_at"] = updatedAt
+			}
 		}
 		rows[table], err = json.Marshal(items)
 		if err != nil {
@@ -252,6 +266,10 @@ func TestSideArchiveRowsWithoutNewFields(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var stamped bool
+	if err = tx.QueryRow(`SELECT s.updated_at=now() AND r.updated_at=now() FROM side_question_requests r JOIN side_question_sessions s USING(session_key) WHERE r.id=$1`, e.ID).Scan(&stamped); err != nil || !stamped {
+		t.Fatalf("archive restore did not renew both timestamps: %v", err)
+	}
 	var info, memory []byte
 	if err = tx.QueryRow(`SELECT context_info,memory FROM side_question_requests r JOIN side_question_sessions s USING(session_key) WHERE r.id=$1`, e.ID).Scan(&info, &memory); err != nil || string(info) != "{}" || string(memory) != "{}" {
 		t.Fatalf("legacy defaults: %s %s %v", info, memory, err)
@@ -261,7 +279,7 @@ func TestSideArchiveRowsWithoutNewFields(t *testing.T) {
 func TestSideClearLateWritersAndDeletedParent(t *testing.T) {
 	d, s := sideFixture(t)
 	ctx := t.Context()
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		e, _, err := d.StartSideRequest(ctx, s, "same-client", "question")
 		if err != nil {
 			t.Fatal(err)

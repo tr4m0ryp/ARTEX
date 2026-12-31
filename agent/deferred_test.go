@@ -10,14 +10,18 @@ import (
 )
 
 func TestDeferredSystem_NoGlobal(t *testing.T) {
-	// No global MCP names → plain single-segment system, no cache boundary.
+	t.Parallel()
+	// No global MCP names → plain single-segment system, still session-fixed,
+	// so the whole prompt is cacheable (#809: boundary 0 meant no cache
+	// breakpoint and every planner/mainagent/chat round rebilled ~21-28k tokens).
 	sys, boundary := deferredSystem("SYS", DeferredInfo{})
-	if len(sys) != 1 || sys[0] != "SYS" || boundary != 0 {
-		t.Fatalf("expected [SYS],0 — got %v,%d", sys, boundary)
+	if len(sys) != 1 || sys[0] != "SYS" || boundary != 1 {
+		t.Fatalf("expected [SYS],1 — got %v,%d", sys, boundary)
 	}
 }
 
 func TestDeferredSystem_WithGlobal(t *testing.T) {
+	t.Parallel()
 	def := DeferredInfo{
 		Deferred:    []string{"mcp__browser__navigate", "mcp__browser__click"},
 		GlobalNames: []string{"mcp__browser__navigate", "mcp__browser__click"},
@@ -36,6 +40,7 @@ func TestDeferredSystem_WithGlobal(t *testing.T) {
 }
 
 func TestDeferredSystem_GatedNotInBlock(t *testing.T) {
+	t.Parallel()
 	// A skill-gated server's tools are deferred but NOT in the global block.
 	def := DeferredInfo{
 		Deferred:    []string{"mcp__browser__navigate", "mcp__secret__do"},
@@ -51,6 +56,7 @@ func TestDeferredSystem_GatedNotInBlock(t *testing.T) {
 }
 
 func TestSeedUnlockFromHistory(t *testing.T) {
+	t.Parallel()
 	skillCall := func(name string) llm.ContentBlock {
 		return llm.ContentBlock{Type: llm.BlockToolUse, Name: "Skill", Input: json.RawMessage(`{"name":"` + name + `"}`)}
 	}
@@ -72,6 +78,7 @@ func TestSeedUnlockFromHistory(t *testing.T) {
 // TestUnlockGatingFlow mirrors what OnInvoke / seedUnlockFromHistory do: a gated
 // tool starts locked and becomes callable only after its skill unlocks it.
 func TestUnlockGatingFlow(t *testing.T) {
+	t.Parallel()
 	serverTools := map[string][]string{"secret": {"mcp__secret__do"}}
 	unlock := actool.NewUnlockSet("mcp__browser__navigate") // global only
 	unlockSkill := func(name string) {
